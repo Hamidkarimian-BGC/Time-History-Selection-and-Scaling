@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://outcrop.bgcengineering.ca/schema/outcrop.schema.json
+# Outcrop catalog card. Full rules: outcrop-app-guide.md in the Outcrop kit, Part A.
+
+schema_version: 1
+id: earthquake-record-selection
+name: Earthquake Record Selection and Scaling
+summary: Finds earthquake records in NGA-West2, NGA-Sub or your own records and scales them to a target spectrum for seismic analysis.
+section: apps
+type: hosted
+# planned until IT hosts it: the schema requires a url for experimental. Change to experimental when IT adds the url.
+status: planned
+owner:
+  name: Hamid Karimian
+  email: hkarimian@bgcengineering.ca   # never shown on the public site
+tags: [seismic, earthquake, ground-motion, time-history, response-spectrum]
+
+sectors: [company-wide]
+teams: [soil-mechanics, civil-geotech]
+functionality: [calculations, data-analysis, data-visualization]
+
+# url: IT fills this in once the app is hosted.
+repo: https://github.com/BGC-Engineering/Target-Spectrum-and-Time-History-Selection-and-Scaling
+docs: https://github.com/BGC-Engineering/Target-Spectrum-and-Time-History-Selection-and-Scaling#readme
+version: 0.1.0
+
+billing: free
+
+access:
+  level: tenant
+requires: []
+data: internal
+
+support:
+  text: Contact the tool owner through Outcrop
+
+page: outcrop/page.md
+screenshots:
+  - file: outcrop/screenshots/01-results.png
+    caption: Fourteen synthetic records selected and scaled to an example target, with the suite mean and the matching period range
+    alt: Results card with screening counts per regime, a chart of scaled spectra in grey, the target in blue and the suite mean dashed, and the start of the records table
+  - file: outcrop/screenshots/02-input-parameters.png
+    caption: Pasting a target spectrum from Excel and checking it on the chart
+    alt: Input parameters tab with a paste box, an editable table of period and Sa values, and a chart of the target spectrum
+  - file: outcrop/screenshots/03-databases.png
+    caption: Adding a subduction flatfile and mapping its tectonic-type codes to interface and intraslab
+    alt: Add-database form listing the flatfile columns that were recognised and a table mapping codes 0 and 1 to Interface and Intraslab
+
+cover_idea: A rugged coastline above a subduction zone at dusk, with layered rock in a cliff face and faint ripples of ground shaking spreading through the strata.

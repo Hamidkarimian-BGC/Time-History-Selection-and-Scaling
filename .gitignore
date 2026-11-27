@@ -1,9 +1,7 @@
-__pycache__/
-*.pyc
-.pytest_cache/
 .venv/
-venv/
-*.egg-info/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
 .env
+outcrop-kit/
 data/
-demo/dist/

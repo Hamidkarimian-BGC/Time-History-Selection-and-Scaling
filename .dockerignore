@@ -1,5 +1,7 @@
+.venv
 .git
+.env
+outcrop-kit
+data
 tests
-__pycache__
-*.pyc
-.pytest_cache
+outcrop

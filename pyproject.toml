@@ -1,11 +1,57 @@
 [project]
-name = "thss"
+name = "earthquake-record-selection"
 version = "0.1.0"
-description = "Earthquake time history selection and scaling for seismic analysis"
-requires-python = ">=3.11"
+description = "Select earthquake acceleration records from ground-motion databases and scale them to a target spectrum."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "fastapi>=0.115",
+    "loguru>=0.7",
+    "numpy>=2.5",
+    "openpyxl>=3.1",
+    "python-multipart>=0.0.20",
+    "scipy>=1.18",
+    "uvicorn>=0.32",
+]
 
-[tool.setuptools]
-packages = ["thss", "api"]
+[project.scripts]
+earthquake-record-import = "earthquake_record_selection.importer:main"
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+[dependency-groups]
+dev = [
+    "httpx2>=2.16",
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "vulture>=2.13",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "UP", "C4", "D", "ANN",
+    "B006", "SIM113", "SIM115", "T10", "T20", "ERA001", "BLE001",
+    "S105", "S106", "S107", "S110", "S112", "PLR0913", "PLR2004", "TID251",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR2004"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.pylint]
+max-args = 4
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "Banned by BGC standards. Use a string annotation or Self."
+"sys.path".msg = "Banned by BGC standards. Fix the packaging instead."
+
+[tool.vulture]
+# FastAPI calls the route functions; vulture can't see that.
+ignore_decorators = ["@app.get", "@app.post", "@app.patch", "@app.delete"]

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Earthquake Record Selection and Scaling · Outcrop</title>
+  <link rel="icon" href="outcrop-mark.svg" type="image/svg+xml">
+  <!-- outcrop-ui, pinned. Not deferred, so the saved theme applies before the page draws. -->
+  <link rel="stylesheet" href="https://outcrop.bgcengineering.ca/kit/ui/0.2.3/outcrop-ui.css">
+  <script src="https://outcrop.bgcengineering.ca/kit/ui/0.2.3/outcrop-ui.js"></script>
+  <link rel="stylesheet" href="app.css">
+  <!-- Plotly basic build, served from this app (pinned, no CDN). Licence: vendor/plotly-LICENSE -->
+  <script src="vendor/plotly-basic.min.js"></script>
+</head>
+<body>
+  <!-- app = id in outcrop.yaml, version = version in outcrop.yaml. -->
+  <outcrop-header app="earthquake-record-selection" name="Earthquake Record Selection and Scaling"></outcrop-header>
+
+  <main class="oc-page" id="main">
+    <header class="intro">
+      <div>
+        <p class="oc-kicker">Seismic analysis</p>
+        <h1>Select and scale earthquake records</h1>
+        <p class="lede">Define a target spectrum and selection criteria, then find and linearly scale horizontal
+          earthquake records from NGA-West2, NGA-Sub or your own records.</p>
+      </div>
+      <div class="intro__actions">
+        <button type="button" class="oc-btn oc-btn--sm" id="btn-save">Save inputs</button>
+        <label class="oc-btn oc-btn--sm file-btn">Open inputs
+          <input type="file" id="open-project" accept=".json">
+        </label>
+      </div>
+    </header>
+
+    <div class="oc-seg tabs" role="tablist" aria-label="Steps">
+      <button type="button" role="tab" id="tab-btn-inputs" aria-controls="tab-inputs" aria-selected="true" aria-pressed="true" data-tab="inputs">1 · Input parameters</button>
+      <button type="button" role="tab" id="tab-btn-scaling" aria-controls="tab-scaling" aria-selected="false" aria-pressed="false" data-tab="scaling">2 · Linear scaling of H components</button>
+    </div>
+
+    <!-- ═══════════════════════════════════════════ TAB 1 -->
+    <section id="tab-inputs" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-inputs">
+      <div class="oc-card">
+        <div class="card-head">
+          <h2>Target spectrum</h2>
+          <div class="row">
+            <button type="button" class="oc-btn oc-btn--sm" id="btn-example">Load example</button>
+            <button type="button" class="oc-btn oc-btn--sm" id="btn-clear-target">Clear</button>
+          </div>
+        </div>
+        <div class="target-grid">
+          <div class="stack">
+            <div class="oc-field">
+              <label for="paste-box">Paste two columns from Excel: period (s), Sa (g)</label>
+              <textarea id="paste-box" rows="5" placeholder="0.0&#9;0.40&#10;0.1&#9;0.85&#10;0.2&#9;0.95"></textarea>
+              <p class="oc-help">Header rows are ignored. Tab, comma or space separated. A period of 0 is the PGA.</p>
+            </div>
+            <button type="button" class="oc-btn oc-btn--sm" id="btn-apply-paste">Use pasted values</button>
+            <div id="target-messages"></div>
+            <div class="oc-table-wrap target-table-wrap">
+              <table id="target-table">
+                <thead><tr><th class="oc-num">#</th><th>Period (s)</th><th>Sa (g)</th><th><span class="oc-visually-hidden">Delete</span></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <button type="button" class="oc-btn oc-btn--sm" id="btn-add-row">Add row</button>
+          </div>
+          <div class="stack">
+            <label class="check"><input type="checkbox" id="target-logy"> Log Sa axis</label>
+            <div id="plot-target" class="plot" role="img" aria-label="Target spectrum chart"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="oc-card">
+        <div class="card-head">
+          <h2>Selection criteria</h2>
+          <p class="oc-help">Tick what records must satisfy. Amplitude measures are checked after scaling.</p>
+        </div>
+        <div class="oc-table-wrap">
+          <table id="criteria-table">
+            <thead><tr><th>Use</th><th>Parameter</th><th>Unit</th><th>Target</th><th>Min</th><th>Max</th><th>Checked on</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════ TAB 2 -->
+    <section id="tab-scaling" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-scaling" hidden>
+      <div class="oc-card">
+        <h2>Scaling setup</h2>
+        <div class="setup-grid">
+          <fieldset>
+            <legend>Period range of interest</legend>
+            <div class="field-row"><label for="tmin">T<sub>min</sub> (s)</label><input type="number" id="tmin" step="0.01" min="0"></div>
+            <div class="field-row"><label for="tmax">T<sub>max</sub> (s)</label><input type="number" id="tmax" step="0.1" min="0"></div>
+          </fieldset>
+          <fieldset>
+            <legend>Number of records needed</legend>
+            <div class="field-row"><label for="n-crustal">Crustal</label><input type="number" id="n-crustal" min="0" step="1"></div>
+            <div class="field-row"><label for="n-interface">Interface</label><input type="number" id="n-interface" min="0" step="1"></div>
+            <div class="field-row"><label for="n-intraslab">Intraslab</label><input type="number" id="n-intraslab" min="0" step="1"></div>
+            <div class="field-row total"><span>Total</span><span id="n-total" class="mono">0</span></div>
+          </fieldset>
+          <fieldset>
+            <legend>Limits</legend>
+            <div class="field-row"><label for="sf-min">Min scale factor</label><input type="number" id="sf-min" step="0.1" min="0"></div>
+            <div class="field-row"><label for="sf-max">Max scale factor</label><input type="number" id="sf-max" step="0.1" min="0"></div>
+            <div class="field-row"><label for="max-per-event">Max records per event</label><input type="number" id="max-per-event" step="1" min="0"></div>
+          </fieldset>
+        </div>
+        <div class="mode-grid" role="radiogroup" aria-label="Scaling mode">
+          <label class="mode-card">
+            <input type="radio" name="mode" value="mean">
+            <span>
+              <strong>Mean H matched to target, H1 and H2 scaled together</strong> <span class="oc-badge">3D analysis</span>
+              <span class="oc-help">One scale factor per record, fitted to the mean horizontal spectrum and applied to both components.</span>
+            </span>
+          </label>
+          <label class="mode-card">
+            <input type="radio" name="mode" value="single">
+            <span>
+              <strong>Single H component matched to target</strong> <span class="oc-badge">2D analysis</span>
+              <span class="oc-help">Each horizontal component is a candidate; the better-fitting component of a record is used.</span>
+            </span>
+          </label>
+        </div>
+        <div class="oc-field measure-field">
+          <label for="measure">Mean definition (3D mode)</label>
+          <select id="measure"></select>
+          <p class="oc-help">Records known only from a flatfile have RotD50 spectra, so choose RotD50 to include them.</p>
+        </div>
+      </div>
+
+      <div class="oc-card">
+        <div class="card-head">
+          <h2>Ground-motion databases</h2>
+          <p class="oc-help">Each record uses the regime from its flatfile; otherwise the database's default regime.</p>
+        </div>
+        <div class="oc-table-wrap">
+          <table id="db-table">
+            <thead><tr><th>Include</th><th>Database</th><th>Default regime</th><th class="oc-num">Records</th><th>By regime</th><th class="oc-num">With time series</th><th class="oc-num">With metadata</th><th>Notes</th><th><span class="oc-visually-hidden">Delete</span></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <details class="add-db" id="add-db">
+          <summary class="oc-btn oc-btn--sm">Add a database</summary>
+          <div class="add-db__form stack">
+            <div class="oc-field"><label for="db-name">Name</label><input type="text" id="db-name" placeholder="e.g. NGA-West2"></div>
+            <div class="oc-field"><label for="db-regime">Default regime</label><select id="db-regime"></select></div>
+            <div class="oc-field">
+              <label for="db-meta">Flatfile or metadata (.csv or .xlsx)</label>
+              <input type="file" id="db-meta" accept=".csv,.xlsx">
+              <p class="oc-help">An NGA-West2 or NGA-Sub flatfile, or a PEER <code>_SearchResults.csv</code>. With a flatfile that has
+                RotD50 spectra you can select records before downloading their time series.</p>
+            </div>
+            <div id="flatfile-report" hidden></div>
+            <div class="oc-field">
+              <label for="db-files">Time series (optional): .AT2 files or the PEER .zip</label>
+              <input type="file" id="db-files" multiple accept=".at2,.AT2,.zip">
+            </div>
+            <div class="row">
+              <button type="button" class="oc-btn oc-btn--sm" id="btn-upload-db">Upload and process</button>
+              <span id="upload-status" class="oc-help" aria-live="polite"></span>
+            </div>
+            <p class="oc-help">Whole databases are better loaded on the server with the <code>earthquake-record-import</code> command (see the README).</p>
+          </div>
+        </details>
+      </div>
+
+      <div class="run-bar">
+        <button type="button" class="oc-btn oc-btn--primary" id="btn-run">Run selection and scaling</button>
+        <span id="run-status" class="oc-help" aria-live="polite"></span>
+      </div>
+
+      <div class="oc-card" id="results-card" hidden>
+        <div class="card-head">
+          <h2>Results</h2>
+          <div class="row">
+            <label class="inline" for="plot-regime">Show <select id="plot-regime"></select></label>
+            <label class="check" id="show-comp-wrap"><input type="checkbox" id="show-components"> H1 and H2</label>
+            <button type="button" class="oc-btn oc-btn--sm" id="btn-copy-rsn" title="Copy the RSNs of the ticked records, e.g. to download them from PEER">Copy RSN list</button>
+            <button type="button" class="oc-btn oc-btn--sm" id="btn-export">Export table (CSV)</button>
+          </div>
+        </div>
+        <div id="warnings" class="stack"></div>
+        <div id="funnel" class="funnel"></div>
+        <p id="suite-summary" class="suite-summary" aria-live="polite"></p>
+        <div id="plot-results" class="plot plot--tall" role="img" aria-label="Scaled spectra, suite mean and target"></div>
+        <div class="oc-table-wrap">
+          <table id="results-table"><thead></thead><tbody></tbody></table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <outcrop-footer app="earthquake-record-selection" version="0.1.0" owner="Hamid Karimian"></outcrop-footer>
+
+  <div id="toasts" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

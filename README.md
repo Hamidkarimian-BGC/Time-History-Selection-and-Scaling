@@ -1,164 +1,104 @@
-# Time History Selection & Scaling (THSS)
+# Earthquake Record Selection and Scaling
 
-Web-based interactive tool for developing and scaling earthquake acceleration
-time histories for seismic analysis.
+Finds earthquake acceleration records in ground-motion databases (NGA-West2, NGA-Sub or your own records) that meet
+your selection criteria, and linearly scales their horizontal components to a target spectrum for 2D or 3D dynamic
+analysis.
 
-## Architecture
+This app follows the Outcrop FastAPI + JS starter: a Python package does every calculation and has tests, a FastAPI
+server exposes it, and a plain JavaScript page in the Outcrop frame collects input and shows the results.
 
-```
-thss/   Python calculation engine (pure NumPy/SciPy, no UI code)
-api/    FastAPI backend – exposes the engine as a JSON API and serves the web UI
-web/    Front end – plain HTML/CSS/JavaScript, interactive plots with Plotly.js
-tests/  pytest suite (closed-form SDOF checks, parser, API)
-```
+## Run it
 
-The browser does the plotting and interaction; all engineering calculations
-run in Python on the server. Plotly.js is vendored in `web/vendor/` so the
-app needs no external network access when deployed.
-
-## Run locally
+You need [uv](https://docs.astral.sh/uv/).
 
 ```bash
-pip install -r requirements-dev.txt
-uvicorn api.main:app --reload
+uv sync
+uv run pytest
+uv run uvicorn earthquake_record_selection.api:app --reload
 ```
 
-Open http://localhost:8000.
+Then open <http://127.0.0.1:8000>. Databases are kept in `./data` (set `RECORD_DATA_DIR` to change it).
+With Docker: `docker build -t earthquake-record-selection .` then
+`docker run -p 8000:8000 -v earthquake-records:/data earthquake-record-selection`.
 
-## Tests
+## Where things go
 
-```bash
-python -m pytest
-```
+| File | What it holds |
+|---|---|
+| `src/earthquake_record_selection/records.py` | Reading time-series files (PEER .AT2 layouts, units converted to g) |
+| `src/earthquake_record_selection/spectra.py` | Response spectra: Nigam and Jennings (1969) exact solution; geometric mean, RotD50, RotD100 |
+| `src/earthquake_record_selection/intensity.py` | PGA, PGV, PGD, Arias intensity, significant durations, CAV |
+| `src/earthquake_record_selection/metadata.py` | Reading flatfiles (CSV and Excel) and PEER search results |
+| `src/earthquake_record_selection/database.py` | Building databases: matching flatfile rows to record files, caching spectra |
+| `src/earthquake_record_selection/selection.py` | Screening, scale factors, ranking, suite mean and ratio to target |
+| `src/earthquake_record_selection/target.py` | Reading a pasted or typed target spectrum |
+| `src/earthquake_record_selection/importer.py` | The `earthquake-record-import` command for whole databases |
+| `src/earthquake_record_selection/constants.py` | Every constant and limit, with units and sources |
+| `src/earthquake_record_selection/api.py` | The web routes. They validate input and call the package. |
+| `src/earthquake_record_selection/static/` | The page. JavaScript collects input, calls the API and shows the result. It never calculates. |
+| `tests/` | Tests with small synthetic inputs whose answers are known. Never client data. |
+| `outcrop.yaml`, `outcrop/` | The Outcrop catalog card, page, screenshots and theme notes |
+| `Dockerfile` | How IT runs the app |
 
-## Deploy (Docker)
+## How it works
 
-```bash
-docker build -t thss .
-docker run -p 8000:8000 thss
-```
+**Spectra.** 5 %-damped pseudo-spectral acceleration on 200 log-spaced periods from 0.01 s to 10 s, using the exact
+piecewise-linear solution of Nigam and Jennings (1969). RotD50 and RotD100 follow Boore (2010): the median and
+maximum over rotation angles 0° to 179° in 1° steps.
 
-The container listens on `$PORT` (default 8000).
+**Scaling.** For each candidate, ln SF = mean(ln Sa_target − ln Sa_record) over the period range (Tmin, the spectrum
+periods inside the range, and Tmax), which minimises the squared log misfit. Candidates are ranked by the RMS of the
+log residual left after scaling.
 
-## Workflow
+- *3D (mean H):* one factor per record, fitted to the geometric mean, RotD50 or RotD100 of H1 and H2, and applied to
+  both components.
+- *2D (single H):* each component is a candidate; at most one component per record is used.
 
-**Tab 1 – Input Parameters**
-- Target spectrum: paste two columns (Period, Sa) from Excel or edit the table.
-- Selection criteria with *use* tick box, target value and min/max range:
-  - Primary: Mw, Rrup, Vs30 (from record metadata)
-  - Secondary: PGA, PGV, Arias intensity, D5-75, D5-95, CAV (computed from the
-    records). Amplitude-dependent measures are checked on the *scaled* record
-    (PGA, PGV, CAV ∝ SF; Ia ∝ SF²).
-
-**Tab 2 – Linear Scaling of H Components**
-- Period range of interest, number of records per tectonic regime, scale-factor
-  limits, max records per event.
-- Mode:
-  - *Mean H → scale H1 & H2* (3D): one SF per record fitted to the geometric
-    mean, RotD50 or RotD100 spectrum.
-  - *Single H component* (2D): each component is a candidate; at most one
-    component per record.
-- Databases: upload PEER `.AT2` files or a PEER download `.zip`, plus optional
-  metadata (PEER `_SearchResults.csv` or a flatfile). Each database is assigned
-  to crustal / interface / intraslab.
-- Results: selection funnel, interactive plot of scaled spectra vs. target with
-  live suite mean, tick boxes to swap in alternates, CSV export.
-
-Scale factors minimise the mean squared log misfit over the period range:
-ln SF = mean(ln Sa_target − ln Sa_record); records are ranked by the RMS of the
-remaining log residual.
-
-Project inputs auto-save in the browser and can be saved/opened as JSON.
+**Screening,** in this order, counting the first check a candidate fails: H1/H2 pair present, spectrum available,
+usable period (1 / lowest usable frequency) at least Tmax, unscaled criteria (Mw, Rrup, Vs30, durations),
+scale-factor limits, scaled criteria (PGA, PGV and CAV × SF; Arias intensity × SF²). Then at most *n* records per
+earthquake.
 
 ## Loading NGA-West2 and NGA-Sub
 
-The databases need a (free) PEER login to download and must not be
-redistributed, so the app indexes copies kept in BGC's own storage.
-
-**1. Inspect the flatfile** – shows which columns were recognised and the
-tectonic-type codes it uses:
+The databases need a free PEER login to download and must not be redistributed, so the app indexes copies kept
+in BGC's own storage. Source files are read in place and never copied or changed.
 
 ```bash
-python -m thss.importer --name "NGA-Sub" --regime interface --flatfile NGAsub_flatfile.csv --inspect
-```
+# See how a flatfile is read: recognised columns and tectonic-type codes. Imports nothing.
+uv run earthquake-record-import --name "NGA-Sub" --regime interface --flatfile NGAsub_flatfile.csv --inspect
 
-**2. Import** (source files are read in place, never copied or changed):
+# NGA-West2, flatfile only: select from the flatfile's RotD50 spectra, download records later
+uv run earthquake-record-import --name "NGA-West2" --regime crustal --flatfile NGA_West2_flatfile.xlsx
 
-```bash
-# NGA-West2: flatfile only - select from flatfile RotD50 spectra, download records later
-python -m thss.importer --name "NGA-West2" --regime crustal --flatfile NGA_West2_flatfile.xlsx
-
-# NGA-West2 with downloaded PEER .AT2 files
-python -m thss.importer --name "NGA-West2" --regime crustal --flatfile NGA_West2_flatfile.xlsx --records /data/ngaw2
-
-# NGA-Sub: map the flatfile's tectonic-type codes (check the NGA-Sub documentation)
-python -m thss.importer --name "NGA-Sub" --regime interface --flatfile NGAsub_flatfile.csv \
+# NGA-Sub with its records, mapping tectonic-type codes (check them in the NGA-Sub documentation)
+uv run earthquake-record-import --name "NGA-Sub" --regime interface --flatfile NGAsub_flatfile.csv \
     --records /data/ngasub --regime-map 0=interface 1=intraslab
 ```
 
-Smaller sets can also be added in the app (*Add database*): the flatfile is
-inspected on selection and its tectonic-type values can be mapped there.
+Records are matched to files by `RSN<number>` in the file name (`--rsn-regex` to change it) or by the flatfile's
+H1/H2 file-name columns. Column names are matched flexibly (case, spacing, punctuation and units are ignored).
+**The NGA-Sub column names and codes have not yet been checked against the released files:** run `--inspect` on
+the real flatfile first. Smaller sets can be added in the app.
 
-**How records are used**
-
-- Each flatfile row is a record. Records are matched to time-series files by
-  `RSN<number>` in the file name (`--rsn-regex` to change) or by the flatfile's
-  H1/H2 file-name columns.
-- Records without time series use the flatfile RotD50 spectrum, so they can
-  be selected with *Mean definition = RotD50*; *Copy RSN list* gives the RSNs
-  to download from PEER. Geometric mean, RotD100 and the 2D mode need time series.
-- Each record's regime comes from the flatfile's tectonic-type column; the
-  database's regime is the default for records without one.
-- Records are excluded when T<sub>max</sub> exceeds the usable period 1/LUF
-  (lowest usable frequency from the flatfile).
-- Time-series units are read from the header (g, cm/s², gal, m/s²) and
-  converted to g; files without units are assumed to be in g and flagged.
-
-Column names are matched flexibly (case, spacing, punctuation and units
-ignored). The NGA-Sub column names and codes have **not yet been checked
-against the real files** – run `--inspect` on the actual flatfile first.
-
-## Data storage
-
-Uploaded databases are stored under `$THSS_DATA_DIR` (default `./data`), one
-folder per database with the original files and a cache of computed spectra.
-Mount a persistent volume there when deploying.
-
-## API
-
-| Method | Path | Description |
-|---|---|---|
-| GET | `/api/health` | Engine status and version |
-| GET | `/api/config` | Criteria definitions, regimes, mean definitions |
-| GET / POST | `/api/databases` | List / upload a database (multipart) |
-| PATCH / DELETE | `/api/databases/{id}` | Rename, change regime / delete |
-| GET | `/api/databases/{id}/records` | Records and metadata in a database |
-| POST | `/api/flatfile/inspect` | Report recognised flatfile columns and tectonic-type values |
-| POST | `/api/select` | Run selection and linear scaling |
-
-## Engine verification (tests)
-
-- Response spectra: closed-form step-load peak response (0–20 % damping),
-  SciPy `lsim` cross-check, PSA→PGA at short period.
-- RotD50/RotD100: analytical identities and brute-force comparison.
-- Intensity measures: closed-form results for constant acceleration.
-- Selection: exact recovery of a known scale factor, criteria, per-event limits.
-
-## Roadmap
-
-Fling-step option · vertical component · spectral matching · target spectrum
-from UHRS including directivity · export of scaled time histories.
-
-## Browser-only demo
-
-`demo/` builds a single self-contained HTML page that runs without the Python
-server, for sharing previews. It reuses `web/` unchanged and swaps the API for
-`demo/engine.js`, a JavaScript port of the engine, preloaded with synthetic
-records (stochastic point-source motions, clearly labelled as synthetic).
+## Tests and checks
 
 ```bash
-python demo/build_demo.py          # -> demo/dist/thss_demo.html
-python demo/verify_engine.py       # checks the JS port against the Python engine
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+uv run vulture src tests
 ```
 
-The Python package remains the reference implementation.
+The tests check the engine against known answers: closed-form SDOF step response (0 to 20 % damping), SciPy's
+`lsim`, PSA → PGA at short period, RotD identities and a brute-force RotD search, closed-form intensity measures,
+exact recovery of a known scale factor, and suite statistics for records at known multiples of the target.
+
+## Python version
+
+Python 3.15, the newest release; NumPy and SciPy publish wheels for it. `requires-python`, `.python-version` and the
+Dockerfile's `FROM` are kept on the same version.
+
+## Building with an AI agent
+
+Point it at `AGENTS.md`.
