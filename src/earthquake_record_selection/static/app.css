@@ -24,6 +24,7 @@
 .inline select { width: auto; min-height: 34px; padding: 5px 10px; }
 
 .target-grid { display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr); gap: 24px; }
+.oc-table-wrap { position: relative; }  /* keeps screen-reader-only labels inside the scrolling table */
 .target-table-wrap { max-height: 320px; overflow: auto; }
 table input[type="number"] { min-height: 34px; padding: 5px 8px; width: 110px; }
 table td { vertical-align: middle; }
@@ -36,7 +37,7 @@ tr.alternate td { color: var(--oc-text-muted); }
 #results-table td, #results-table th { white-space: nowrap; }
 #results-table td.files { font-size: 12.5px; }
 
-.plot { min-height: 360px; }
+.plot { min-height: 360px; overflow: hidden; }  /* long chart titles must not widen the page on phones */
 .plot--tall { min-height: 500px; }
 
 fieldset { border: 1px solid var(--oc-line); border-radius: var(--oc-radius-sm); padding: 12px 16px 8px; margin: 0; min-width: 0; }
