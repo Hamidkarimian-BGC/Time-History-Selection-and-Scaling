@@ -9,26 +9,179 @@
 </head>
 <body>
   <header>
-    <h1>Time History Selection &amp; Scaling</h1>
-    <span id="status" class="status"></span>
+    <div class="brand">
+      <h1>Time History Selection &amp; Scaling</h1>
+      <span id="status" class="status"></span>
+    </div>
+    <div class="project-actions">
+      <button id="btn-save" class="btn ghost" title="Download the project inputs as JSON">Save project</button>
+      <label class="btn ghost" title="Open a saved project JSON">Open project
+        <input type="file" id="open-project" accept=".json" hidden>
+      </label>
+    </div>
   </header>
-  <main>
-    <aside id="sidebar">
-      <h2>Records</h2>
-      <label class="drop" id="drop">
-        <input type="file" id="file-input" accept=".at2,.AT2,.txt" multiple hidden>
-        Drop PEER .AT2 files here<br><small>or click to browse</small>
-      </label>
-      <label class="field">Damping ratio
-        <input type="number" id="damping" value="0.05" min="0" max="0.5" step="0.01">
-      </label>
-      <ul id="record-list"></ul>
-    </aside>
-    <section id="plots">
-      <div id="plot-spectrum" class="plot"></div>
-      <div id="plot-acc" class="plot"></div>
-    </section>
-  </main>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="inputs" role="tab"><span class="num">1</span> Input Parameters</button>
+    <button class="tab" data-tab="scaling" role="tab"><span class="num">2</span> Linear Scaling of H Components</button>
+  </nav>
+
+  <!-- ===================================================== TAB 1 -->
+  <section id="tab-inputs" class="tab-panel active">
+    <div class="card">
+      <div class="card-head">
+        <h2>Target Spectrum</h2>
+        <div class="row gap">
+          <button id="btn-example" class="btn ghost small">Load example</button>
+          <button id="btn-clear-target" class="btn ghost small">Clear</button>
+        </div>
+      </div>
+      <div class="target-grid">
+        <div>
+          <label class="lbl" for="paste-box">Paste two columns from Excel – Period (s), Sa (g)</label>
+          <textarea id="paste-box" rows="5" placeholder="0.0&#9;0.40&#10;0.1&#9;0.85&#10;0.2&#9;0.95&#10;..."></textarea>
+          <div class="row gap mt">
+            <button id="btn-apply-paste" class="btn small">Apply pasted values</button>
+            <span class="hint">Header rows are ignored. Tab, comma or space separated.</span>
+          </div>
+          <div class="table-wrap target-table-wrap mt">
+            <table id="target-table" class="grid">
+              <thead><tr><th>#</th><th>Period (s)</th><th>Sa (g)</th><th></th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <button id="btn-add-row" class="btn ghost small mt">+ Add row</button>
+        </div>
+        <div>
+          <div class="row gap end">
+            <label class="hint"><input type="checkbox" id="target-logy"> Log Sa axis</label>
+          </div>
+          <div id="plot-target" class="plot"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Selection Criteria</h2>
+        <span class="hint">Tick the parameters the records must satisfy. Amplitude measures are checked <em>after</em> scaling.</span>
+      </div>
+      <div class="table-wrap">
+        <table id="criteria-table" class="grid criteria">
+          <thead><tr>
+            <th>Use</th><th>Parameter</th><th>Unit</th><th>Target</th><th>Min</th><th>Max</th><th>Checked on</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================== TAB 2 -->
+  <section id="tab-scaling" class="tab-panel">
+    <div class="card">
+      <div class="card-head"><h2>Scaling Setup</h2></div>
+      <div class="setup-grid">
+        <fieldset>
+          <legend>Period range of interest</legend>
+          <label class="field"><span>T<sub>min</sub> (s)</span> <input type="number" id="tmin" step="0.01" min="0"></label>
+          <label class="field"><span>T<sub>max</sub> (s)</span> <input type="number" id="tmax" step="0.1" min="0"></label>
+        </fieldset>
+        <fieldset>
+          <legend>Number of required time histories</legend>
+          <label class="field">Crustal <input type="number" id="n-crustal" min="0" step="1"></label>
+          <label class="field">Interface <input type="number" id="n-interface" min="0" step="1"></label>
+          <label class="field">Intraslab <input type="number" id="n-intraslab" min="0" step="1"></label>
+          <div class="field total">Total <span id="n-total">0</span></div>
+        </fieldset>
+        <fieldset>
+          <legend>Limits</legend>
+          <label class="field">Min scale factor <input type="number" id="sf-min" step="0.1" min="0"></label>
+          <label class="field">Max scale factor <input type="number" id="sf-max" step="0.1" min="0"></label>
+          <label class="field">Max records / event <input type="number" id="max-per-event" step="1" min="0"></label>
+        </fieldset>
+      </div>
+      <div class="mode-grid">
+        <label class="mode-card">
+          <input type="radio" name="mode" value="mean">
+          <div>
+            <strong>Mean H matched to target → scale H1 &amp; H2</strong>
+            <span class="tag">3D analysis</span>
+            <p>One scale factor per record, fitted to the mean horizontal spectrum and applied to both components.</p>
+            <label class="field inline">Mean definition
+              <select id="measure"></select>
+            </label>
+          </div>
+        </label>
+        <label class="mode-card">
+          <input type="radio" name="mode" value="single">
+          <div>
+            <strong>Single H component matched to target</strong>
+            <span class="tag">2D analysis</span>
+            <p>Each horizontal component is a candidate; the better-fitting component of a record is used.</p>
+          </div>
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Ground-Motion Databases</h2>
+        <span class="hint">Assign each database to a tectonic regime. Only included databases are searched.</span>
+      </div>
+      <div class="table-wrap">
+        <table id="db-table" class="grid">
+          <thead><tr><th>Include</th><th>Database</th><th>Regime</th><th>Records (pairs)</th><th>With metadata</th><th>Notes</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <details class="add-db mt" id="add-db">
+        <summary class="btn ghost small">+ Add database</summary>
+        <div class="add-db-form">
+          <label class="field">Name <input type="text" id="db-name" placeholder="e.g. NGA-West2 subset"></label>
+          <label class="field">Regime <select id="db-regime"></select></label>
+          <label class="field">Records
+            <input type="file" id="db-files" multiple accept=".at2,.AT2,.zip,.csv">
+          </label>
+          <label class="field">Metadata (optional)
+            <input type="file" id="db-meta" accept=".csv">
+          </label>
+          <p class="hint">Upload PEER <code>.AT2</code> files (or the PEER download <code>.zip</code>). Metadata: PEER
+            <code>_SearchResults.csv</code> or any flatfile with RSN, Magnitude, Rrup, Vs30 columns.</p>
+          <button id="btn-upload-db" class="btn small">Upload &amp; process</button>
+          <span id="upload-status" class="hint"></span>
+        </div>
+      </details>
+    </div>
+
+    <div class="run-bar">
+      <button id="btn-run" class="btn primary">Run selection &amp; scaling</button>
+      <span id="run-status" class="hint"></span>
+    </div>
+
+    <div class="card" id="results-card" hidden>
+      <div class="card-head">
+        <h2>Results</h2>
+        <div class="row gap">
+          <label class="hint">Show
+            <select id="plot-regime"></select>
+          </label>
+          <label class="hint" id="show-comp-wrap"><input type="checkbox" id="show-components"> H1/H2</label>
+          <button id="btn-export" class="btn ghost small">Export table (CSV)</button>
+        </div>
+      </div>
+      <div id="warnings" class="warnings"></div>
+      <div id="funnel" class="funnel"></div>
+      <div id="suite-summary" class="suite-summary"></div>
+      <div id="plot-results" class="plot tall"></div>
+      <div class="table-wrap mt">
+        <table id="results-table" class="grid results">
+          <thead></thead><tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

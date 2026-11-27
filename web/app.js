@@ -1,97 +1,532 @@
-// THSS front end: talks to the Python API, draws interactive Plotly charts.
-const state = { records: [], selected: null };
+// THSS front end. All engineering calculations run in the Python API;
+// this file manages inputs, project state and interactive Plotly charts.
+"use strict";
+
 const $ = (id) => document.getElementById(id);
+const STORAGE_KEY = "thss.project.v1";
+const REGIME_LABEL = { crustal: "Crustal", interface: "Interface", intraslab: "Intraslab" };
+const PLOT_CONFIG = { responsive: true, displaylogo: false };
+const COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b",
+  "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"];
 
-function setStatus(msg) { $("status").textContent = msg; }
+const EXAMPLE_TARGET = [ // illustrative only – not for design
+  [0.0, 0.40], [0.05, 0.62], [0.1, 0.82], [0.2, 0.95], [0.3, 0.93], [0.5, 0.80],
+  [0.75, 0.62], [1.0, 0.50], [2.0, 0.27], [3.0, 0.17], [5.0, 0.085], [10.0, 0.03],
+];
 
-async function analyse(file) {
-  const fd = new FormData();
-  fd.append("file", file);
-  fd.append("damping", $("damping").value);
-  const res = await fetch("/api/record", { method: "POST", body: fd });
-  const body = await res.json();
-  if (!res.ok) throw new Error(body.detail || res.statusText);
-  body.file = file;
-  body.visible = true;
+// ------------------------------------------------------------------ state
+const defaultProject = () => ({
+  version: 1,
+  target: { rows: [] },
+  criteria: {},                       // key -> {enabled, target, min, max}
+  scaling: {
+    tmin: 0.2, tmax: 2.0, n: { crustal: 11, interface: 0, intraslab: 0 },
+    mode: "mean", measure: "geomean", sfMin: 0.5, sfMax: 4.0, maxPerEvent: 3,
+    dbInclude: {},                    // db id -> bool
+  },
+});
+
+let project = loadProject();
+const rt = { config: null, databases: [], results: null, included: {}, plotRegime: "all" };
+
+function loadProject() {
+  try {
+    const p = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (p && p.version === 1) return mergeDeep(defaultProject(), p);
+  } catch (_) { /* ignore */ }
+  return defaultProject();
+}
+function saveProject() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(project)); } catch (_) { /* ignore */ }
+}
+function mergeDeep(base, extra) {
+  for (const [k, v] of Object.entries(extra || {})) {
+    base[k] = v && typeof v === "object" && !Array.isArray(v) && base[k] && typeof base[k] === "object"
+      ? mergeDeep(base[k], v) : v;
+  }
+  return base;
+}
+
+const setStatus = (msg) => { $("status").textContent = msg; };
+const num = (v) => (v === "" || v === null || v === undefined || isNaN(+v) ? null : +v);
+const fmt = (v, d = 3) => {
+  if (v === null || v === undefined || !Number.isFinite(+v)) return "–";
+  const x = +v;
+  if (x !== 0 && (Math.abs(x) >= 1e5 || Math.abs(x) < 1e-3)) return x.toExponential(2);
+  return Math.abs(x) >= 10 ** d ? String(Math.round(x)) : String(+x.toPrecision(d));
+};
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, opts);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const d = body.detail;
+    throw new Error(Array.isArray(d) ? d.map((x) => `${x.loc?.slice(-1)[0]}: ${x.msg}`).join("; ") : d || res.statusText);
+  }
   return body;
 }
 
-async function addFiles(files) {
-  for (const f of files) {
-    setStatus(`Processing ${f.name}…`);
-    try {
-      const rec = await analyse(f);
-      state.records = state.records.filter((r) => r.name !== rec.name).concat(rec);
-      state.selected = rec.name;
-    } catch (e) {
-      alert(`${f.name}: ${e.message}`);
+// ------------------------------------------------------------------- tabs
+document.querySelectorAll(".tab").forEach((btn) => btn.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${btn.dataset.tab}`));
+  window.dispatchEvent(new Event("resize")); // let Plotly size hidden plots
+  if (btn.dataset.tab === "scaling") renderResultsPlot();
+}));
+
+// ======================================================== TAB 1: target
+function parsePasted(text) {
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const parts = line.trim().split(/[\t,;]+|\s+/).filter(Boolean).map(Number);
+    if (parts.length >= 2 && parts.slice(0, 2).every(Number.isFinite)) rows.push([parts[0], parts[1]]);
+  }
+  return rows;
+}
+
+function cleanTarget(rows) {
+  const seen = new Map();
+  rows.filter(([t, s]) => Number.isFinite(t) && Number.isFinite(s) && t >= 0 && s > 0)
+    .forEach(([t, s]) => seen.set(t, s));
+  return [...seen.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+function setTarget(rows) {
+  project.target.rows = cleanTarget(rows);
+  saveProject();
+  renderTargetTable();
+  renderTargetPlot();
+}
+
+function renderTargetTable() {
+  const tbody = $("target-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  project.target.rows.forEach((r, i) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${i + 1}</td>
+      <td><input type="number" step="any" value="${r[0]}"></td>
+      <td><input type="number" step="any" value="${r[1]}"></td>
+      <td><button class="icon-btn" title="Delete row">✕</button></td>`;
+    const [inT, inS] = tr.querySelectorAll("input");
+    const update = () => { r[0] = +inT.value; r[1] = +inS.value; saveProject(); renderTargetPlot(); };
+    inT.addEventListener("input", update);
+    inS.addEventListener("input", update);
+    inT.addEventListener("change", () => setTarget(project.target.rows));
+    inS.addEventListener("change", () => setTarget(project.target.rows));
+    tr.querySelector("button").onclick = () => { project.target.rows.splice(i, 1); setTarget(project.target.rows); };
+    tbody.appendChild(tr);
+  });
+  if (!project.target.rows.length) {
+    tbody.innerHTML = `<tr><td colspan="4" class="hint">No target spectrum yet – paste values above or add rows.</td></tr>`;
+  }
+}
+
+function targetTrace(extra = {}) {
+  const rows = project.target.rows.filter((r) => r[0] > 0);
+  return {
+    x: rows.map((r) => r[0]), y: rows.map((r) => r[1]), name: "Target", mode: "lines+markers",
+    line: { color: "#111", width: 3 }, marker: { size: 5 },
+    hovertemplate: "T = %{x:.3f} s<br>Sa = %{y:.3f} g<extra>Target</extra>", ...extra,
+  };
+}
+
+function renderTargetPlot() {
+  const pga = project.target.rows.find((r) => r[0] === 0);
+  Plotly.react("plot-target", project.target.rows.length ? [targetTrace()] : [], {
+    margin: { l: 60, r: 20, t: 36, b: 50 },
+    title: { text: "Target spectrum" + (pga ? ` (PGA = ${fmt(pga[1])} g, T = 0 not shown on log axis)` : ""), font: { size: 13 } },
+    xaxis: { title: "Period (s)", type: "log" },
+    yaxis: { title: "Sa (g)", type: $("target-logy").checked ? "log" : "linear", rangemode: "tozero" },
+    showlegend: false,
+  }, PLOT_CONFIG);
+}
+
+$("btn-apply-paste").onclick = () => {
+  const rows = parsePasted($("paste-box").value);
+  if (!rows.length) return alert("No numeric (Period, Sa) pairs found in the pasted text.");
+  setTarget(rows);
+  $("paste-box").value = "";
+  setStatus(`Target spectrum: ${project.target.rows.length} points`);
+};
+$("btn-add-row").onclick = () => {
+  const last = project.target.rows[project.target.rows.length - 1];
+  project.target.rows.push(last ? [+(last[0] * 1.5).toPrecision(3), last[1]] : [0.1, 0.5]);
+  setTarget(project.target.rows);
+};
+$("btn-example").onclick = () => setTarget(EXAMPLE_TARGET.map((r) => [...r]));
+$("btn-clear-target").onclick = () => confirm("Clear the target spectrum?") && setTarget([]);
+$("target-logy").onchange = renderTargetPlot;
+// Pasting directly onto the table also works
+$("target-table").addEventListener("paste", (e) => {
+  const rows = parsePasted(e.clipboardData.getData("text"));
+  if (rows.length > 1) { e.preventDefault(); setTarget(rows); }
+});
+
+// ====================================================== TAB 1: criteria
+function renderCriteria() {
+  const tbody = $("criteria-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  for (const group of ["primary", "secondary"]) {
+    const g = document.createElement("tr");
+    g.className = "group";
+    g.innerHTML = `<td colspan="7">${group} parameters</td>`;
+    tbody.appendChild(g);
+    for (const c of rt.config.criteria.filter((x) => x.group === group)) {
+      const st = (project.criteria[c.key] ||= { enabled: false, target: null, min: null, max: null });
+      const tr = document.createElement("tr");
+      tr.className = st.enabled ? "" : "off";
+      const v = (x) => (x === null || x === undefined ? "" : x);
+      tr.innerHTML = `<td><input type="checkbox" ${st.enabled ? "checked" : ""}></td>
+        <td>${esc(c.label)}</td><td>${esc(c.unit)}</td>
+        <td><input type="number" step="any" data-f="target" value="${v(st.target)}"></td>
+        <td><input type="number" step="any" data-f="min" value="${v(st.min)}"></td>
+        <td><input type="number" step="any" data-f="max" value="${v(st.max)}"></td>
+        <td class="hint">${c.scale_exp === 0 ? "record (unscaled)" : `scaled record (∝ SF${c.scale_exp === 2 ? "²" : ""})`}</td>`;
+      tr.querySelector("input[type=checkbox]").onchange = (e) => {
+        st.enabled = e.target.checked; tr.className = st.enabled ? "" : "off"; saveProject();
+      };
+      tr.querySelectorAll("input[type=number]").forEach((inp) => inp.addEventListener("input", () => {
+        st[inp.dataset.f] = num(inp.value); saveProject();
+      }));
+      tbody.appendChild(tr);
     }
   }
-  setStatus(`${state.records.length} record(s) loaded`);
-  render();
 }
 
-async function recompute() {
-  setStatus("Recomputing spectra…");
-  state.records = await Promise.all(state.records.map(async (r) => ({ ...(await analyse(r.file)), visible: r.visible })));
-  setStatus(`${state.records.length} record(s) loaded`);
-  render();
+// ================================================= TAB 2: scaling setup
+const SETUP_FIELDS = [
+  ["tmin", (s) => s.tmin, (s, v) => (s.tmin = v)],
+  ["tmax", (s) => s.tmax, (s, v) => (s.tmax = v)],
+  ["n-crustal", (s) => s.n.crustal, (s, v) => (s.n.crustal = v)],
+  ["n-interface", (s) => s.n.interface, (s, v) => (s.n.interface = v)],
+  ["n-intraslab", (s) => s.n.intraslab, (s, v) => (s.n.intraslab = v)],
+  ["sf-min", (s) => s.sfMin, (s, v) => (s.sfMin = v)],
+  ["sf-max", (s) => s.sfMax, (s, v) => (s.sfMax = v)],
+  ["max-per-event", (s) => s.maxPerEvent, (s, v) => (s.maxPerEvent = v)],
+];
+
+function renderSetup() {
+  const s = project.scaling;
+  for (const [id, get, set] of SETUP_FIELDS) {
+    $(id).value = get(s) ?? "";
+    $(id).oninput = () => { set(s, num($(id).value)); updateTotal(); saveProject(); };
+  }
+  $("measure").innerHTML = Object.entries(rt.config.measures)
+    .map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+  $("measure").value = s.measure;
+  $("measure").onchange = () => { s.measure = $("measure").value; saveProject(); };
+  document.querySelectorAll("input[name=mode]").forEach((r) => {
+    r.checked = r.value === s.mode;
+    r.onchange = () => { s.mode = r.value; saveProject(); };
+  });
+  $("db-regime").innerHTML = rt.config.regimes.map((r) => `<option value="${r}">${REGIME_LABEL[r]}</option>`).join("");
+  updateTotal();
+}
+function updateTotal() {
+  const n = project.scaling.n;
+  $("n-total").textContent = (n.crustal || 0) + (n.interface || 0) + (n.intraslab || 0);
 }
 
-function renderList() {
-  const ul = $("record-list");
-  ul.innerHTML = "";
-  for (const r of state.records) {
-    const li = document.createElement("li");
-    li.innerHTML = `<input type="checkbox" ${r.visible ? "checked" : ""}>
-      <span class="name" title="${r.name}">${r.name}</span>
-      <span class="pga">${r.pga.toFixed(3)} g</span><button title="Remove">✕</button>`;
-    li.querySelector("input").onchange = (e) => { r.visible = e.target.checked; render(); };
-    li.querySelector(".name").onclick = () => { state.selected = r.name; render(); };
-    li.querySelector("button").onclick = () => {
-      state.records = state.records.filter((x) => x !== r);
-      render();
+// ===================================================== TAB 2: databases
+async function refreshDatabases() {
+  rt.databases = await api("/api/databases");
+  renderDatabases();
+}
+
+function renderDatabases() {
+  const tbody = $("db-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  if (!rt.databases.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="hint">No databases yet – add one below.</td></tr>`;
+    return;
+  }
+  for (const db of rt.databases) {
+    const inc = project.scaling.dbInclude[db.id] ?? true;
+    const tr = document.createElement("tr");
+    tr.className = inc ? "" : "off";
+    const notes = db.n_warnings ? `<span title="${esc(db.warnings.join("\n"))}">⚠ ${db.n_warnings} warning(s)</span>` : "";
+    tr.innerHTML = `<td><input type="checkbox" ${inc ? "checked" : ""}></td>
+      <td>${esc(db.name)}</td>
+      <td><select>${rt.config.regimes.map((r) => `<option value="${r}" ${r === db.regime ? "selected" : ""}>${REGIME_LABEL[r]}</option>`).join("")}</select></td>
+      <td class="num">${db.n_pairs}</td><td class="num">${db.n_with_metadata}</td>
+      <td class="hint">${notes}</td>
+      <td><button class="icon-btn" title="Delete database">✕</button></td>`;
+    tr.querySelector("input").onchange = (e) => {
+      project.scaling.dbInclude[db.id] = e.target.checked; tr.className = e.target.checked ? "" : "off"; saveProject();
     };
-    if (r.name === state.selected) li.style.fontWeight = "600";
-    ul.appendChild(li);
+    tr.querySelector("select").onchange = async (e) => {
+      try { Object.assign(db, await api(`/api/databases/${db.id}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ regime: e.target.value }),
+      })); } catch (err) { alert(err.message); }
+    };
+    tr.querySelector("button").onclick = async () => {
+      if (!confirm(`Delete database "${db.name}" from the server?`)) return;
+      await api(`/api/databases/${db.id}`, { method: "DELETE" });
+      delete project.scaling.dbInclude[db.id];
+      saveProject();
+      refreshDatabases();
+    };
+    tbody.appendChild(tr);
   }
 }
 
-const layoutBase = { margin: { l: 60, r: 20, t: 40, b: 50 }, hovermode: "closest", legend: { orientation: "h", y: -0.2 } };
-const config = { responsive: true, displaylogo: false };
+$("btn-upload-db").onclick = async () => {
+  const files = $("db-files").files;
+  if (!files.length) return alert("Choose .AT2 files or a .zip first.");
+  const fd = new FormData();
+  fd.append("name", $("db-name").value || "Database");
+  fd.append("regime", $("db-regime").value);
+  for (const f of files) fd.append("files", f);
+  if ($("db-meta").files[0]) fd.append("metadata", $("db-meta").files[0]);
+  const btn = $("btn-upload-db");
+  btn.disabled = true;
+  $("upload-status").textContent = `Uploading ${files.length} file(s) and computing spectra…`;
+  try {
+    const db = await api("/api/databases", { method: "POST", body: fd });
+    $("upload-status").textContent = `Added "${db.name}": ${db.n_pairs} records` + (db.n_warnings ? `, ${db.n_warnings} warning(s)` : "");
+    $("db-files").value = ""; $("db-meta").value = ""; $("db-name").value = "";
+    await refreshDatabases();
+  } catch (err) {
+    $("upload-status").textContent = "";
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
 
-function renderPlots() {
-  const vis = state.records.filter((r) => r.visible);
-  Plotly.react("plot-spectrum", vis.map((r) => ({
-    x: r.spectrum.period, y: r.spectrum.psa, name: r.name, mode: "lines",
-    hovertemplate: "T = %{x:.3f} s<br>PSA = %{y:.3f} g<extra>%{fullData.name}</extra>",
-  })), {
-    ...layoutBase,
-    title: { text: `Pseudo-acceleration response spectra (ζ = ${(+$("damping").value * 100).toFixed(1)}%)`, font: { size: 14 } },
-    xaxis: { title: "Period (s)", type: "log" },
-    yaxis: { title: "PSA (g)" },
-  }, config);
+// ======================================================= TAB 2: run
+$("btn-run").onclick = async () => {
+  const s = project.scaling;
+  const rows = project.target.rows;
+  if (rows.filter((r) => r[0] > 0).length < 2) return alert("Define a target spectrum on the Input Parameters tab first.");
+  const body = {
+    target: { periods: rows.map((r) => r[0]), sa: rows.map((r) => r[1]) },
+    criteria: Object.entries(project.criteria).map(([key, c]) => ({ key, ...c })),
+    tmin: s.tmin, tmax: s.tmax, mode: s.mode, measure: s.measure,
+    n_required: { crustal: s.n.crustal || 0, interface: s.n.interface || 0, intraslab: s.n.intraslab || 0 },
+    databases: rt.databases.map((d) => ({ id: d.id, include: s.dbInclude[d.id] ?? true })),
+    sf_min: s.sfMin ?? 0, sf_max: s.sfMax ?? 1e6, max_per_event: s.maxPerEvent || null,
+  };
+  $("btn-run").disabled = true;
+  $("run-status").textContent = "Running…";
+  try {
+    rt.results = await api("/api/select", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    rt.results.request = body;
+    rt.included = {};
+    for (const reg of Object.values(rt.results.regimes)) for (const r of reg.records) rt.included[r.id] = r.selected;
+    $("run-status").textContent = `Done – ${new Date().toLocaleTimeString()}`;
+    renderResults();
+  } catch (err) {
+    $("run-status").textContent = "";
+    alert(err.message);
+  } finally {
+    $("btn-run").disabled = false;
+  }
+};
 
-  const sel = state.records.find((r) => r.name === state.selected);
-  Plotly.react("plot-acc", sel ? [{
-    x: sel.time, y: sel.acc, mode: "lines", name: sel.name, line: { width: 1 },
-    hovertemplate: "t = %{x:.3f} s<br>a = %{y:.4f} g<extra></extra>",
-  }] : [], {
-    ...layoutBase,
-    title: { text: sel ? `Acceleration – ${sel.name}` : "Acceleration (select a record)", font: { size: 14 } },
-    xaxis: { title: "Time (s)" }, yaxis: { title: "Acceleration (g)" }, showlegend: false,
-  }, config);
+// ===================================================== TAB 2: results
+function allRecords() {
+  if (!rt.results) return [];
+  return Object.values(rt.results.regimes).flatMap((reg) => reg.records);
+}
+function shownRecords() {
+  return allRecords().filter((r) => rt.plotRegime === "all" || r.regime === rt.plotRegime);
 }
 
-function render() { renderList(); renderPlots(); }
+function renderResults() {
+  const res = rt.results;
+  $("results-card").hidden = false;
+  const regimes = Object.keys(res.regimes);
+  $("plot-regime").innerHTML = `<option value="all">All regimes</option>` +
+    regimes.map((r) => `<option value="${r}">${REGIME_LABEL[r]}</option>`).join("");
+  if (rt.plotRegime !== "all" && !regimes.includes(rt.plotRegime)) rt.plotRegime = "all";
+  $("plot-regime").value = rt.plotRegime;
+  $("show-comp-wrap").style.display = res.request.mode === "mean" ? "" : "none";
 
-// Wiring
-const drop = $("drop");
-$("file-input").onchange = (e) => addFiles(e.target.files);
-["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
-["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
-drop.addEventListener("drop", (e) => addFiles(e.dataTransfer.files));
-$("damping").onchange = () => state.records.length && recompute();
+  $("warnings").innerHTML = res.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join("");
+  const label = (k) => {
+    if (k === "candidates") return "Candidates";
+    if (k === "no_pair") return "No H1/H2 pair";
+    if (k === "sf_limits") return "Outside SF limits";
+    const c = rt.config.criteria.find((x) => `crit_${x.key}` === k);
+    return c ? `Failed ${c.label.split(",")[0]}` : k;
+  };
+  $("funnel").innerHTML = regimes.map((r) => {
+    const reg = res.regimes[r];
+    const chips = Object.entries(reg.funnel).filter(([k, v]) => k === "candidates" || v > 0)
+      .map(([k, v]) => `<span class="chip">${esc(label(k))}: <b>${v}</b></span>`).join("");
+    return `<span class="chip"><b>${REGIME_LABEL[r]}</b></span>${chips}<span class="chip">Passing: <b>${reg.n_passing}</b></span>`;
+  }).join("");
+  renderResultsTable();
+  renderResultsPlot();
+}
 
-fetch("/api/health").then((r) => r.json()).then((h) => setStatus(`Engine v${h.version} ready`)).catch(() => setStatus("API offline"));
-render();
+const IM_COLS = ["pga", "pgv", "ia", "d595"];
+
+function renderResultsTable() {
+  const recs = shownRecords();
+  const imLabel = (k) => { const c = rt.config.criteria.find((x) => x.key === k); return `${c.label.split(", ").pop()} (${c.unit})`; };
+  $("results-table").querySelector("thead").innerHTML = `<tr><th>Use</th><th>#</th><th>Regime</th><th>RSN</th>
+    <th>Event</th><th>Year</th><th>Station</th><th>Mw</th><th>Rrup (km)</th><th>Vs30 (m/s)</th><th>Comp.</th>
+    <th>SF</th><th>Misfit (ln)</th>${IM_COLS.map((k) => `<th>${esc(imLabel(k))}<br><span class="hint">scaled</span></th>`).join("")}<th>Files</th></tr>`;
+  const tbody = $("results-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  let altHeader = false;
+  recs.forEach((r, i) => {
+    if (!r.selected && !altHeader) {
+      altHeader = true;
+      const g = document.createElement("tr");
+      g.className = "group";
+      g.innerHTML = `<td colspan="${14 + IM_COLS.length}">Alternates (next best candidates)</td>`;
+      tbody.appendChild(g);
+    }
+    const on = rt.included[r.id];
+    const tr = document.createElement("tr");
+    tr.className = (r.selected ? "" : "alt ") + (on ? "on" : "off");
+    tr.innerHTML = `<td><input type="checkbox" ${on ? "checked" : ""}></td><td>${i + 1}</td>
+      <td>${REGIME_LABEL[r.regime]}</td><td>${r.rsn ?? "–"}</td><td>${esc(r.event ?? "–")}</td><td>${r.year ?? "–"}</td>
+      <td>${esc(r.station ?? "–")}</td><td class="num">${fmt(r.mw)}</td><td class="num">${fmt(r.rrup)}</td>
+      <td class="num">${fmt(r.vs30)}</td><td>${r.component}</td><td class="num"><b>${r.sf.toFixed(3)}</b></td>
+      <td class="num">${r.misfit.toFixed(3)}</td>
+      ${IM_COLS.map((k) => `<td class="num">${fmt(r.im_scaled[k])}</td>`).join("")}
+      <td class="hint">${esc(r.files.join(", "))}</td>`;
+    tr.querySelector("input").onchange = (e) => {
+      rt.included[r.id] = e.target.checked;
+      tr.classList.toggle("on", e.target.checked);
+      tr.classList.toggle("off", !e.target.checked);
+      renderResultsPlot();
+    };
+    tbody.appendChild(tr);
+  });
+}
+
+function geoMean(arrays) {
+  const n = arrays.length;
+  return arrays[0].map((_, j) => Math.exp(arrays.reduce((s, a) => s + Math.log(a[j]), 0) / n));
+}
+function interpLogLog(x, xs, ys) {
+  const lx = Math.log(x);
+  for (let i = 0; i < xs.length - 1; i++) {
+    if (xs[i] <= x && x <= xs[i + 1]) {
+      const t = (lx - Math.log(xs[i])) / (Math.log(xs[i + 1]) - Math.log(xs[i]));
+      return Math.exp(Math.log(ys[i]) + t * (Math.log(ys[i + 1]) - Math.log(ys[i])));
+    }
+  }
+  return NaN;
+}
+
+function renderResultsPlot() {
+  const res = rt.results;
+  if (!res || $("results-card").hidden) return;
+  const T = res.periods;
+  const req = res.request;
+  const used = shownRecords().filter((r) => rt.included[r.id]);
+  const showComp = req.mode === "mean" && $("show-components").checked;
+  const matchName = req.mode === "mean" ? rt.config.measures[req.measure] : "Single component";
+  const traces = [];
+  used.forEach((r, i) => {
+    const color = COLORS[i % COLORS.length];
+    const label = `${r.rsn ? "RSN" + r.rsn : r.files[0]} ${req.mode === "single" ? r.component : ""} (SF ${r.sf.toFixed(2)})`;
+    traces.push({ x: T, y: r.spectra.match, name: label, mode: "lines", line: { color, width: 1.3 }, legendgroup: r.id,
+      hovertemplate: `T = %{x:.3f} s<br>Sa = %{y:.3f} g<extra>${esc(label)}</extra>` });
+    if (showComp) for (const c of ["h1", "h2"]) {
+      traces.push({ x: T, y: r.spectra[c], name: `${label} ${c.toUpperCase()}`, mode: "lines", showlegend: false,
+        legendgroup: r.id, line: { color, width: 0.8, dash: c === "h1" ? "dot" : "dash" }, opacity: 0.7,
+        hovertemplate: `T = %{x:.3f} s<br>Sa = %{y:.3f} g<extra>${esc(label)} ${c.toUpperCase()}</extra>` });
+    }
+  });
+  let summary = "";
+  if (used.length) {
+    const mean = geoMean(used.map((r) => r.spectra.match));
+    traces.push({ x: T, y: mean, name: `Suite mean (${used.length})`, mode: "lines",
+      line: { color: "#d62728", width: 3.5, dash: "dash" },
+      hovertemplate: "T = %{x:.3f} s<br>Mean Sa = %{y:.3f} g<extra>Suite mean</extra>" });
+    const tg = project.target.rows.filter((r) => r[0] > 0);
+    const ratios = T.map((t, j) => (t >= req.tmin && t <= req.tmax ? mean[j] / interpLogLog(t, tg.map((r) => r[0]), tg.map((r) => r[1])) : NaN))
+      .filter(Number.isFinite);
+    if (ratios.length) {
+      const lo = Math.min(...ratios), hi = Math.max(...ratios);
+      summary = `Suite mean / target over ${req.tmin}–${req.tmax} s: min <span class="${lo >= 0.9 ? "ok" : "bad"}">${lo.toFixed(2)}</span>,
+        max ${hi.toFixed(2)} · ${used.length} record(s) · matched on ${esc(matchName)}`;
+    }
+  } else {
+    summary = "No records ticked.";
+  }
+  $("suite-summary").innerHTML = summary;
+  traces.unshift(targetTrace({ mode: "lines" }));
+  Plotly.react("plot-results", traces, {
+    margin: { l: 60, r: 20, t: 20, b: 50 },
+    xaxis: { title: "Period (s)", type: "log" },
+    yaxis: { title: `Sa (g) – ${matchName}` },
+    shapes: [{ type: "rect", xref: "x", yref: "paper", x0: req.tmin, x1: req.tmax, y0: 0, y1: 1,
+      fillcolor: "rgba(31,111,235,0.07)", line: { width: 0 }, layer: "below" }],
+    legend: { font: { size: 11 } },
+    hovermode: "closest",
+  }, PLOT_CONFIG);
+}
+
+$("plot-regime").onchange = () => { rt.plotRegime = $("plot-regime").value; renderResultsTable(); renderResultsPlot(); };
+$("show-components").onchange = renderResultsPlot;
+
+$("btn-export").onclick = () => {
+  const cols = ["selected", "regime", "rsn", "event", "year", "station", "mechanism", "mw", "rrup", "vs30",
+    "component", "sf", "misfit", ...rt.config.criteria.filter((c) => c.source === "im").map((c) => `${c.key}_scaled`), "files", "database"];
+  const lines = [cols.join(",")];
+  for (const r of shownRecords()) {
+    const vals = cols.map((c) => {
+      if (c === "selected") return rt.included[r.id] ? 1 : 0;
+      if (c.endsWith("_scaled")) return r.im_scaled[c.replace("_scaled", "")];
+      if (c === "files") return r.files.join(" ");
+      return r[c];
+    });
+    lines.push(vals.map((v) => (v === null || v === undefined ? "" : `"${String(v).replace(/"/g, '""')}"`)).join(","));
+  }
+  download("thss_selection.csv", lines.join("\n"), "text/csv");
+};
+
+// =================================================== project save/open
+function download(name, text, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+$("btn-save").onclick = () => download("thss_project.json", JSON.stringify(project, null, 2), "application/json");
+$("open-project").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const p = JSON.parse(await f.text());
+    if (p.version !== 1) throw new Error("Unsupported project file.");
+    project = mergeDeep(defaultProject(), p);
+    saveProject();
+    renderAll();
+    setStatus(`Opened ${f.name}`);
+  } catch (err) { alert(err.message); }
+  e.target.value = "";
+};
+
+// ------------------------------------------------------------------ init
+function renderAll() {
+  renderTargetTable();
+  renderTargetPlot();
+  renderCriteria();
+  renderSetup();
+  renderDatabases();
+}
+
+(async function init() {
+  try {
+    const [health, config] = await Promise.all([api("/api/health"), api("/api/config")]);
+    rt.config = config;
+    rt.databases = await api("/api/databases");
+    renderAll();
+    setStatus(`Engine v${health.version} ready`);
+  } catch (err) {
+    setStatus("API offline – " + err.message);
+  }
+})();
