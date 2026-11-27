@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>THSS – Time History Selection &amp; Scaling</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/vendor/plotly.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Time History Selection &amp; Scaling</h1>
+    <span id="status" class="status"></span>
+  </header>
+  <main>
+    <aside id="sidebar">
+      <h2>Records</h2>
+      <label class="drop" id="drop">
+        <input type="file" id="file-input" accept=".at2,.AT2,.txt" multiple hidden>
+        Drop PEER .AT2 files here<br><small>or click to browse</small>
+      </label>
+      <label class="field">Damping ratio
+        <input type="number" id="damping" value="0.05" min="0" max="0.5" step="0.01">
+      </label>
+      <ul id="record-list"></ul>
+    </aside>
+    <section id="plots">
+      <div id="plot-spectrum" class="plot"></div>
+      <div id="plot-acc" class="plot"></div>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

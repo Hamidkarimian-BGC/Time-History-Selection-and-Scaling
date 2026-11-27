@@ -1,0 +1,11 @@
+[project]
+name = "thss"
+version = "0.1.0"
+description = "Earthquake time history selection and scaling for seismic analysis"
+requires-python = ">=3.11"
+
+[tool.setuptools]
+packages = ["thss", "api"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
