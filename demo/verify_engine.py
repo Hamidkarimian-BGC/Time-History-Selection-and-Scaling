@@ -57,7 +57,8 @@ def main() -> int:
             for k, v in p.im[c].items():
                 worst = max(worst, abs(q["im"][c][k] / v - 1) if v else abs(q["im"][c][k]))
     print(f"spectra + intensity measures: max relative difference = {worst:.2e}")
-    ok = worst < 1e-9
+    # Python stores database spectra as float32 (~6e-8 relative precision)
+    ok = worst < 1e-6
 
     for name, req in requests.items():
         s = ScalingSettings(tmin=req["tmin"], tmax=req["tmax"], mode=req["mode"],
@@ -71,9 +72,10 @@ def main() -> int:
                    [r["id"].split(":", 1)[1] for r in jr["records"]]
         sf_diff = max(abs(a["sf"] / b["sf"] - 1) for a, b in zip(py["records"], jr["records"]))
         same_funnel = py["funnel"] == jr["funnel"]
+        # spectra returned to the browser may contain None (no data) in Python
         print(f"selection {name:16s}: same ranking={same_ids} same funnel={same_funnel} "
               f"max SF diff={sf_diff:.1e}")
-        ok &= same_ids and same_funnel and sf_diff < 1e-9
+        ok &= same_ids and same_funnel and sf_diff < 1e-6
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

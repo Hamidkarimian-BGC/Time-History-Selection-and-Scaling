@@ -128,27 +128,30 @@
     <div class="card">
       <div class="card-head">
         <h2>Ground-Motion Databases</h2>
-        <span class="hint">Assign each database to a tectonic regime. Only included databases are searched.</span>
+        <span class="hint">Records use the regime from the flatfile where it has one, otherwise the database's default regime. Only included databases are searched.</span>
       </div>
       <div class="table-wrap">
         <table id="db-table" class="grid">
-          <thead><tr><th>Include</th><th>Database</th><th>Regime</th><th>Records (pairs)</th><th>With metadata</th><th>Notes</th><th></th></tr></thead>
+          <thead><tr><th>Include</th><th>Database</th><th>Default regime</th><th>Records</th><th>Records by regime</th><th>With time series</th><th>With metadata</th><th>Notes</th><th></th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
       <details class="add-db mt" id="add-db">
         <summary class="btn ghost small">+ Add database</summary>
         <div class="add-db-form">
-          <label class="field">Name <input type="text" id="db-name" placeholder="e.g. NGA-West2 subset"></label>
-          <label class="field">Regime <select id="db-regime"></select></label>
-          <label class="field">Records
-            <input type="file" id="db-files" multiple accept=".at2,.AT2,.zip,.csv">
+          <label class="field">Name <input type="text" id="db-name" placeholder="e.g. NGA-West2"></label>
+          <label class="field">Default regime <select id="db-regime"></select></label>
+          <label class="field">Flatfile / metadata
+            <input type="file" id="db-meta" accept=".csv,.xlsx">
           </label>
-          <label class="field">Metadata (optional)
-            <input type="file" id="db-meta" accept=".csv">
+          <label class="field">Time series (optional)
+            <input type="file" id="db-files" multiple accept=".at2,.AT2,.zip">
           </label>
-          <p class="hint">Upload PEER <code>.AT2</code> files (or the PEER download <code>.zip</code>). Metadata: PEER
-            <code>_SearchResults.csv</code> or any flatfile with RSN, Magnitude, Rrup, Vs30 columns.</p>
+          <div id="flatfile-report" class="flatfile-report" hidden></div>
+          <p class="hint">Flatfile: NGA-West2 or NGA-Sub flatfile (<code>.xlsx</code> / <code>.csv</code>) or a PEER
+            <code>_SearchResults.csv</code>. With a flatfile that has RotD50 spectra you can select records before
+            downloading any time series. Time series: PEER <code>.AT2</code> files or the PEER download <code>.zip</code>.
+            Whole databases are better loaded on the server with <code>python -m thss.importer</code>.</p>
           <button id="btn-upload-db" class="btn small">Upload &amp; process</button>
           <span id="upload-status" class="hint"></span>
         </div>
@@ -168,6 +171,7 @@
             <select id="plot-regime"></select>
           </label>
           <label class="hint" id="show-comp-wrap"><input type="checkbox" id="show-components"> H1/H2</label>
+          <button id="btn-copy-rsn" class="btn ghost small" title="Copy the RSNs of the ticked records, e.g. to download them from PEER">Copy RSN list</button>
           <button id="btn-export" class="btn ghost small">Export table (CSV)</button>
         </div>
       </div>

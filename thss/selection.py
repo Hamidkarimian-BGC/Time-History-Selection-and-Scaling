@@ -68,9 +68,15 @@ class ScalingSettings:
 
 
 def interp_loglog(x_new, x, y):
+    """Log-log interpolation; NaN outside the range of finite positive data."""
     x, y = np.asarray(x, float), np.asarray(y, float)
-    ok = (x > 0) & (y > 0)
-    return np.exp(np.interp(np.log(x_new), np.log(x[ok]), np.log(y[ok])))
+    ok = (x > 0) & np.isfinite(y) & (y > 0)
+    x_new = np.asarray(x_new, float)
+    if ok.sum() < 2:
+        return np.full(x_new.shape, np.nan)
+    out = np.exp(np.interp(np.log(x_new), np.log(x[ok]), np.log(y[ok])))
+    out[(x_new < x[ok].min() * (1 - 1e-9)) | (x_new > x[ok].max() * (1 + 1e-9))] = np.nan
+    return out
 
 
 def eval_periods(tmin: float, tmax: float) -> np.ndarray:
@@ -88,10 +94,16 @@ def _event_key(p: PairEntry, db: Database) -> str:
 def _im_value(p: PairEntry, key: str, comp: str | None) -> float | None:
     if comp is not None:
         return p.im.get(comp, {}).get(key)
-    v1, v2 = p.im["h1"].get(key), p.im.get("h2", {}).get(key)
-    if v1 is None or v2 is None:
-        return None
-    return float(np.sqrt(v1 * v2))  # geometric mean of the two components
+    if "h1" in p.im and "h2" in p.im:
+        v1, v2 = p.im["h1"].get(key), p.im["h2"].get(key)
+        if v1 is None or v2 is None:
+            return None
+        return float(np.sqrt(v1 * v2))  # geometric mean of the two components
+    return p.meta.get(key)  # flatfile value (no time series yet)
+
+
+def _nan_to_none(a) -> list:
+    return [None if not np.isfinite(v) else float(v) for v in a]
 
 
 def select_and_scale(
@@ -132,50 +144,68 @@ def select_and_scale(
     results = {"periods": DEFAULT_PERIODS.tolist(), "regimes": {}, "warnings": []}
     for regime in REGIMES:
         n_req = int(s.n_required.get(regime, 0) or 0)
-        dbs = [db for db, r in databases if r == regime]
+        pool = [(p, db) for db, default in databases for p in db.pairs
+                if (p.regime or default) == regime]
         if n_req <= 0:
             continue
-        if not dbs:
-            results["warnings"].append(f"{regime}: {n_req} record(s) requested but no "
-                                       "database is assigned to this regime.")
+        if not pool:
+            results["warnings"].append(f"{regime}: {n_req} record(s) requested but the "
+                                       "included databases have no records of this regime.")
             continue
 
-        funnel = {"candidates": 0, "no_pair": 0, "sf_limits": 0}
+        funnel = {"candidates": 0, "no_pair": 0, "no_spectrum": 0, "luf": 0, "sf_limits": 0}
         funnel.update({f"crit_{c.key}": 0 for c in active})
         passing = []
-        for db in dbs:
-            for p in db.pairs:
-                comps = [None] if s.mode == "mean" else [c for c in ("h1", "h2") if c in p.spectra]
-                for comp in comps:
-                    funnel["candidates"] += 1
-                    if comp is None and "h2" not in p.spectra:
-                        funnel["no_pair"] += 1
-                        continue
+        flatfile_only = 0
+        for p, db in pool:
+            if s.mode == "mean":
+                comps = [None]
+            else:
+                comps = [c for c in ("h1", "h2") if c in p.spectra] or ["missing"]
+            for comp in comps:
+                funnel["candidates"] += 1
+                if comp is None and p.has_ts and "h2" not in p.spectra:
+                    funnel["no_pair"] += 1
+                    continue
+                key = s.measure if comp is None else comp
+                if key not in p.spectra:
+                    funnel["no_spectrum"] += 1
+                    if not p.has_ts and "rotd50" in p.spectra:
+                        flatfile_only += 1
+                    continue
+                luf = p.meta.get("luf")
+                if luf and luf > 0 and s.tmax > 1.0 / luf:
+                    funnel["luf"] += 1
+                    continue
 
-                    def value(c, sf=1.0, comp=comp, p=p):
-                        info = CRITERIA_BY_KEY[c.key]
-                        v = (p.meta.get(c.key) if info["source"] == "meta"
-                             else _im_value(p, c.key, comp))
-                        return None if v is None else v * sf ** info["scale_exp"]
+                def value(c, sf=1.0, comp=comp, p=p):
+                    info = CRITERIA_BY_KEY[c.key]
+                    v = (p.meta.get(c.key) if info["source"] == "meta"
+                         else _im_value(p, c.key, comp))
+                    return None if v is None else v * sf ** info["scale_exp"]
 
-                    failed = next((c for c in unscaled if not c.passes(value(c))), None)
-                    if failed:
-                        funnel[f"crit_{failed.key}"] += 1
-                        continue
-                    spec = p.spectra[s.measure if comp is None else comp]
-                    ln_rec = np.log(np.maximum(interp_loglog(Te, DEFAULT_PERIODS, spec), 1e-12))
-                    ln_sf = float(np.mean(ln_target - ln_rec))
-                    sf = float(np.exp(ln_sf))
-                    if not (s.sf_min <= sf <= s.sf_max):
-                        funnel["sf_limits"] += 1
-                        continue
-                    failed = next((c for c in scaled if not c.passes(value(c, sf))), None)
-                    if failed:
-                        funnel[f"crit_{failed.key}"] += 1
-                        continue
-                    misfit = float(np.sqrt(np.mean((ln_target - ln_rec - ln_sf) ** 2)))
-                    ims = {c["key"]: value(Criterion(c["key"]), sf) for c in CRITERIA}
-                    passing.append((misfit, sf, p, db, comp, ims))
+                failed = next((c for c in unscaled if not c.passes(value(c))), None)
+                if failed:
+                    funnel[f"crit_{failed.key}"] += 1
+                    continue
+                spec = np.asarray(p.spectra[key], dtype=float)
+                rec_te = interp_loglog(Te, DEFAULT_PERIODS, spec)
+                if not np.all(np.isfinite(rec_te)):
+                    funnel["no_spectrum"] += 1  # does not cover the period range
+                    continue
+                ln_rec = np.log(np.maximum(rec_te, 1e-12))
+                ln_sf = float(np.mean(ln_target - ln_rec))
+                sf = float(np.exp(ln_sf))
+                if not (s.sf_min <= sf <= s.sf_max):
+                    funnel["sf_limits"] += 1
+                    continue
+                failed = next((c for c in scaled if not c.passes(value(c, sf))), None)
+                if failed:
+                    funnel[f"crit_{failed.key}"] += 1
+                    continue
+                misfit = float(np.sqrt(np.mean((ln_target - ln_rec - ln_sf) ** 2)))
+                ims = {c["key"]: value(Criterion(c["key"]), sf) for c in CRITERIA}
+                passing.append((misfit, sf, p, db, comp, ims))
 
         passing.sort(key=lambda x: x[0])
         chosen, alternates = [], []
@@ -198,6 +228,12 @@ def select_and_scale(
             bucket.append(_candidate_dict(p, db, regime, comp, sf, misfit, ims, s,
                                           selected=bucket is chosen))
 
+        if flatfile_only:
+            what = ("the single-component (2D) mode needs H1/H2 spectra" if s.mode == "single"
+                    else "choose RotD50 as the mean definition to include them")
+            results["warnings"].append(
+                f"{regime}: {flatfile_only} record(s) have only flatfile RotD50 spectra (no time "
+                f"series yet) and were skipped - {what}.")
         if len(chosen) < n_req:
             results["warnings"].append(f"{regime}: only {len(chosen)} of {n_req} requested "
                                        "records satisfy the criteria.")
@@ -211,16 +247,18 @@ def select_and_scale(
 
 
 def _candidate_dict(p, db, regime, comp, sf, misfit, ims, s, selected) -> dict:
+    sc = lambda k: _nan_to_none(np.asarray(p.spectra[k], dtype=float) * sf)  # noqa: E731
     spectra = {}
     if comp is None:
-        spectra["match"] = (p.spectra[s.measure] * sf).tolist()
-        spectra["h1"] = (p.spectra["h1"] * sf).tolist()
-        spectra["h2"] = (p.spectra["h2"] * sf).tolist()
+        spectra["match"] = sc(s.measure)
+        for k in ("h1", "h2"):
+            if k in p.spectra:
+                spectra[k] = sc(k)
         component = "H1 + H2"
     else:
-        spectra["match"] = (p.spectra[comp] * sf).tolist()
+        spectra["match"] = sc(comp)
         component = comp.upper()
-    files = [p.h1] + ([p.h2] if p.h2 else [])
+    files = [f for f in (p.h1, p.h2) if f]
     if comp == "h2":
         files = [p.h2]
     elif comp == "h1":
@@ -230,8 +268,8 @@ def _candidate_dict(p, db, regime, comp, sf, misfit, ims, s, selected) -> dict:
         "id": f"{p.id}:{comp or 'pair'}", "database": db.name, "regime": regime,
         "rsn": m.get("rsn"), "event": m.get("event"), "year": m.get("year"),
         "station": m.get("station"), "mechanism": m.get("mechanism"),
-        "mw": m.get("mw"), "rrup": m.get("rrup"), "vs30": m.get("vs30"),
+        "mw": m.get("mw"), "rrup": m.get("rrup"), "vs30": m.get("vs30"), "luf": m.get("luf"),
         "component": component, "files": files, "dt": p.dt, "npts": p.npts,
-        "sf": sf, "misfit": misfit, "im_scaled": ims, "selected": selected,
-        "spectra": spectra,
+        "has_ts": p.has_ts, "sf": sf, "misfit": misfit, "im_scaled": ims,
+        "selected": selected, "spectra": spectra,
     }

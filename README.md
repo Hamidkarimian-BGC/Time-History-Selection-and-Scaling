@@ -70,6 +70,54 @@ remaining log residual.
 
 Project inputs auto-save in the browser and can be saved/opened as JSON.
 
+## Loading NGA-West2 and NGA-Sub
+
+The databases need a (free) PEER login to download and must not be
+redistributed, so the app indexes copies kept in BGC's own storage.
+
+**1. Inspect the flatfile** – shows which columns were recognised and the
+tectonic-type codes it uses:
+
+```bash
+python -m thss.importer --name "NGA-Sub" --regime interface --flatfile NGAsub_flatfile.csv --inspect
+```
+
+**2. Import** (source files are read in place, never copied or changed):
+
+```bash
+# NGA-West2: flatfile only - select from flatfile RotD50 spectra, download records later
+python -m thss.importer --name "NGA-West2" --regime crustal --flatfile NGA_West2_flatfile.xlsx
+
+# NGA-West2 with downloaded PEER .AT2 files
+python -m thss.importer --name "NGA-West2" --regime crustal --flatfile NGA_West2_flatfile.xlsx --records /data/ngaw2
+
+# NGA-Sub: map the flatfile's tectonic-type codes (check the NGA-Sub documentation)
+python -m thss.importer --name "NGA-Sub" --regime interface --flatfile NGAsub_flatfile.csv \
+    --records /data/ngasub --regime-map 0=interface 1=intraslab
+```
+
+Smaller sets can also be added in the app (*Add database*): the flatfile is
+inspected on selection and its tectonic-type values can be mapped there.
+
+**How records are used**
+
+- Each flatfile row is a record. Records are matched to time-series files by
+  `RSN<number>` in the file name (`--rsn-regex` to change) or by the flatfile's
+  H1/H2 file-name columns.
+- Records without time series use the flatfile RotD50 spectrum, so they can
+  be selected with *Mean definition = RotD50*; *Copy RSN list* gives the RSNs
+  to download from PEER. Geometric mean, RotD100 and the 2D mode need time series.
+- Each record's regime comes from the flatfile's tectonic-type column; the
+  database's regime is the default for records without one.
+- Records are excluded when T<sub>max</sub> exceeds the usable period 1/LUF
+  (lowest usable frequency from the flatfile).
+- Time-series units are read from the header (g, cm/s², gal, m/s²) and
+  converted to g; files without units are assumed to be in g and flagged.
+
+Column names are matched flexibly (case, spacing, punctuation and units
+ignored). The NGA-Sub column names and codes have **not yet been checked
+against the real files** – run `--inspect` on the actual flatfile first.
+
 ## Data storage
 
 Uploaded databases are stored under `$THSS_DATA_DIR` (default `./data`), one
@@ -85,6 +133,7 @@ Mount a persistent volume there when deploying.
 | GET / POST | `/api/databases` | List / upload a database (multipart) |
 | PATCH / DELETE | `/api/databases/{id}` | Rename, change regime / delete |
 | GET | `/api/databases/{id}/records` | Records and metadata in a database |
+| POST | `/api/flatfile/inspect` | Report recognised flatfile columns and tectonic-type values |
 | POST | `/api/select` | Run selection and linear scaling |
 
 ## Engine verification (tests)

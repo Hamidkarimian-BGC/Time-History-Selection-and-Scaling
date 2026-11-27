@@ -225,7 +225,7 @@
       if (!m.event) m.event = r1.meta.description.split(",")[0].trim() || null;
       const spectra = r2 ? pairSpectra(r1.acc, r2.acc, r1.dt, DEFAULT_PERIODS, z) : { h1: responseSpectrum(r1.acc, r1.dt, DEFAULT_PERIODS, z) };
       const im = r2 ? { h1: intensityMeasures(r1.acc, r1.dt), h2: intensityMeasures(r2.acc, r2.dt) } : { h1: intensityMeasures(r1.acc, r1.dt) };
-      db.pairs.push({ id: `${db.id}:${db.pairs.length}`, h1: r1.name, h2: r2 ? r2.name : null, dt: r1.dt,
+      db.pairs.push({ id: `${db.id}:${db.pairs.length}`, has_ts: true, regime: null, h1: r1.name, h2: r2 ? r2.name : null, dt: r1.dt,
         npts: Math.max(r1.acc.length, r2 ? r2.acc.length : 0), meta: m, spectra, im });
       if (onProgress) onProgress(gi + 1, groups.length);
     });
@@ -240,8 +240,10 @@
   // ---------------------------------------------------------- selection
   function interpLogLog(xNew, xs, ys) {
     const lx = [], ly = [];
-    xs.forEach((x, i) => { if (x > 0 && ys[i] > 0) { lx.push(Math.log(x)); ly.push(Math.log(ys[i])); } });
-    return xNew.map((x) => Math.exp(interp(Math.log(x), lx, ly)));
+    xs.forEach((x, i) => { if (x > 0 && ys[i] > 0 && Number.isFinite(ys[i])) { lx.push(Math.log(x)); ly.push(Math.log(ys[i])); } });
+    if (lx.length < 2) return xNew.map(() => NaN);
+    const lo = Math.exp(lx[0]) * (1 - 1e-9), hi = Math.exp(lx[lx.length - 1]) * (1 + 1e-9);
+    return xNew.map((x) => (x < lo || x > hi ? NaN : Math.exp(interp(Math.log(x), lx, ly))));
   }
   function evalPeriods(tmin, tmax) {
     return [tmin, ...DEFAULT_PERIODS.filter((t) => t > tmin && t < tmax), tmax];
@@ -269,17 +271,23 @@
     const results = { periods: DEFAULT_PERIODS, regimes: {}, warnings: [] };
     for (const regime of REGIMES) {
       const nReq = Math.trunc(req.n_required?.[regime] || 0);
-      const these = dbs.filter((d) => d.regime === regime);
+      const pool = [];
+      for (const db of dbs) for (const p of db.pairs) if ((p.regime || db.regime) === regime) pool.push([p, db]);
       if (nReq <= 0) continue;
-      if (!these.length) { results.warnings.push(`${regime}: ${nReq} record(s) requested but no database is assigned to this regime.`); continue; }
-      const funnel = { candidates: 0, no_pair: 0, sf_limits: 0 };
+      if (!pool.length) { results.warnings.push(`${regime}: ${nReq} record(s) requested but the included databases have no records of this regime.`); continue; }
+      const funnel = { candidates: 0, no_pair: 0, no_spectrum: 0, luf: 0, sf_limits: 0 };
       active.forEach((c) => (funnel[`crit_${c.key}`] = 0));
       const passing = [];
-      for (const db of these) for (const p of db.pairs) {
-        const comps = mode === "mean" ? [null] : ["h1", "h2"].filter((c) => p.spectra[c]);
+      for (const [p, db] of pool) {
+        let comps = mode === "mean" ? [null] : ["h1", "h2"].filter((c) => p.spectra[c]);
+        if (!comps.length) comps = ["missing"];
         for (const comp of comps) {
           funnel.candidates++;
-          if (comp === null && !p.spectra.h2) { funnel.no_pair++; continue; }
+          if (comp === null && p.has_ts !== false && !p.spectra.h2) { funnel.no_pair++; continue; }
+          const key = comp === null ? measure : comp;
+          if (!p.spectra[key]) { funnel.no_spectrum++; continue; }
+          const luf = p.meta.luf;
+          if (luf && luf > 0 && tmax > 1 / luf) { funnel.luf++; continue; }
           const value = (key, sf = 1) => {
             const info = CRIT[key];
             const v = info.source === "meta" ? p.meta[key] : imValue(p, key, comp);
@@ -287,8 +295,9 @@
           };
           let failed = unscaled.find((c) => !passes(c, value(c.key)));
           if (failed) { funnel[`crit_${failed.key}`]++; continue; }
-          const spec = p.spectra[comp === null ? measure : comp];
-          const lnR = interpLogLog(Te, DEFAULT_PERIODS, spec).map((v) => Math.log(Math.max(v, 1e-12)));
+          const recTe = interpLogLog(Te, DEFAULT_PERIODS, p.spectra[key]);
+          if (!recTe.every(Number.isFinite)) { funnel.no_spectrum++; continue; }
+          const lnR = recTe.map((v) => Math.log(Math.max(v, 1e-12)));
           const lnSf = lnT.reduce((s, v, i) => s + v - lnR[i], 0) / Te.length, sf = Math.exp(lnSf);
           if (!(req.sf_min <= sf && sf <= req.sf_max)) { funnel.sf_limits++; continue; }
           failed = scaled.find((c) => !passes(c, value(c.key, sf)));
@@ -324,8 +333,9 @@
     const m = p.meta;
     return { id: `${p.id}:${comp || "pair"}`, database: db.name, regime, rsn: m.rsn ?? null, event: m.event ?? null,
       year: m.year ?? null, station: m.station ?? null, mechanism: m.mechanism ?? null, mw: m.mw ?? null,
-      rrup: m.rrup ?? null, vs30: m.vs30 ?? null, component: comp === null ? "H1 + H2" : comp.toUpperCase(),
-      files, dt: p.dt, npts: p.npts, sf, misfit, im_scaled: ims, selected, spectra };
+      rrup: m.rrup ?? null, vs30: m.vs30 ?? null, luf: m.luf ?? null,
+      component: comp === null ? "H1 + H2" : comp.toUpperCase(), files, dt: p.dt, npts: p.npts,
+      has_ts: p.has_ts !== false, sf, misfit, im_scaled: ims, selected, spectra };
   }
 
   const api = { G, DEFAULT_PERIODS, REGIMES, parseAT2, sdofDisp, responseSpectrum, pairSpectra,

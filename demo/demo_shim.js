@@ -124,6 +124,7 @@
     if (path === "/api/health") return json({ status: "ok", version: CFG.version + " (browser demo)" });
     if (path === "/api/config") return json(CFG.config);
     await ready;
+    if (path === "/api/flatfile/inspect") return fail("Reading NGA flatfiles (.xlsx / large .csv) needs the full server app. In this demo, upload .AT2 files with a PEER _SearchResults.csv.");
     if (path === "/api/databases" && method === "GET") return json([...dbs.values()].map(E.dbSummary));
     if (path === "/api/databases" && method === "POST") {
       const fd = opts.body, regime = fd.get("regime");

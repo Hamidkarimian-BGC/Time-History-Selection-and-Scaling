@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import zipfile
 from pathlib import Path
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field
 
 import thss
 from thss.database import REGIMES, Registry
+from thss.metadata import parse_flatfile, read_rows, regime_from_text
 from thss.selection import CRITERIA, MEASURES, Criterion, ScalingSettings, select_and_scale
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,41 +45,75 @@ def list_databases() -> list[dict]:
 
 
 def _collect_uploads(files: list[UploadFile], metadata: UploadFile | None):
-    at2: dict[str, str] = {}
-    meta_text = metadata.file.read().decode(errors="replace") if metadata else None
+    """Return ({name: text} of time series, metadata bytes, metadata filename)."""
+    ts: dict[str, str] = {}
+    meta_bytes, meta_name = (metadata.file.read(), metadata.filename or "") if metadata else (None, "")
     for f in files:
         name = Path(f.filename or "").name
         data = f.file.read()
-        if name.lower().endswith(".zip"):
+        low = name.lower()
+        if low.endswith(".zip"):
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
                 if sum(i.file_size for i in zf.infolist()) > MAX_UNZIPPED_BYTES:
                     raise HTTPException(413, f"{name}: archive too large when extracted.")
                 for info in zf.infolist():
                     inner = Path(info.filename).name
-                    if inner.lower().endswith(".at2"):
-                        at2[inner] = zf.read(info).decode(errors="replace")
-                    elif inner.lower().endswith(".csv") and meta_text is None:
-                        meta_text = zf.read(info).decode(errors="replace")
-        elif name.lower().endswith(".at2"):
-            at2[name] = data.decode(errors="replace")
-        elif name.lower().endswith(".csv") and meta_text is None:
-            meta_text = data.decode(errors="replace")
-    return at2, meta_text
+                    il = inner.lower()
+                    if il.endswith(".at2"):
+                        ts[inner] = zf.read(info).decode(errors="replace")
+                    elif il.endswith((".csv", ".xlsx")) and meta_bytes is None:
+                        meta_bytes, meta_name = zf.read(info), inner
+        elif low.endswith(".at2"):
+            ts[name] = data.decode(errors="replace")
+        elif low.endswith((".csv", ".xlsx")) and meta_bytes is None:
+            meta_bytes, meta_name = data, name
+    return ts, meta_bytes, meta_name
+
+
+def _regime_map(text: str | None) -> dict[str, str] | None:
+    if not text:
+        return None
+    try:
+        m = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(422, "regime_map must be JSON, e.g. {\"0\": \"interface\"}.") from exc
+    bad = {v for v in m.values() if v not in REGIMES}
+    if bad:
+        raise HTTPException(422, f"Unknown regime(s) {sorted(bad)} in regime_map.")
+    return {str(k): v for k, v in m.items()}
+
+
+@app.post("/api/flatfile/inspect")
+def inspect_flatfile(metadata: UploadFile = File(...)) -> dict:
+    """Report how a flatfile will be read: recognised columns, PSA periods
+    and the tectonic-type values that need mapping."""
+    try:
+        ff = parse_flatfile(read_rows(metadata.file.read(), metadata.filename or ""))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    rep = ff.report()
+    rep["regime_guess"] = {v: regime_from_text(v) for v in rep["regime_values"]}
+    return rep
 
 
 @app.post("/api/databases")
 def create_database(
     name: str = Form(...),
     regime: str = Form(...),
-    files: list[UploadFile] = File(...),
+    files: list[UploadFile] = File(default=[]),
     metadata: UploadFile | None = File(None),
+    regime_map: str | None = Form(None),
 ) -> dict:
     if regime not in REGIMES:
         raise HTTPException(422, f"Regime must be one of {list(REGIMES)}.")
-    at2, meta_text = _collect_uploads(files, metadata)
-    if not at2:
-        raise HTTPException(422, "No .AT2 files found in the upload.")
-    db = registry.add(name.strip() or "Database", regime, at2, meta_text)
+    ts, meta_bytes, meta_name = _collect_uploads(files, metadata)
+    if not ts and meta_bytes is None:
+        raise HTTPException(422, "Upload time-series files (.AT2 / .zip) and/or a flatfile (.csv / .xlsx).")
+    db = registry.add(name.strip() or "Database", regime, ts, meta_bytes,
+                      metadata_filename=meta_name, regime_map=_regime_map(regime_map))
+    if not db.pairs:
+        registry.remove(db.id)
+        raise HTTPException(422, "No usable records were found. " + "; ".join(db.warnings[:5]))
     return db.summary()
 
 

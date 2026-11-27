@@ -280,7 +280,7 @@ function renderDatabases() {
   const tbody = $("db-table").querySelector("tbody");
   tbody.innerHTML = "";
   if (!rt.databases.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="hint">No databases yet – add one below.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="hint">No databases yet – add one below.</td></tr>`;
     return;
   }
   for (const db of rt.databases) {
@@ -288,10 +288,12 @@ function renderDatabases() {
     const tr = document.createElement("tr");
     tr.className = inc ? "" : "off";
     const notes = db.n_warnings ? `<span title="${esc(db.warnings.join("\n"))}">⚠ ${db.n_warnings} warning(s)</span>` : "";
+    const byReg = Object.entries(db.n_by_regime || {}).map(([r, n]) => `${REGIME_LABEL[r]} ${n}`).join(" · ");
     tr.innerHTML = `<td><input type="checkbox" ${inc ? "checked" : ""}></td>
       <td>${esc(db.name)}</td>
-      <td><select>${rt.config.regimes.map((r) => `<option value="${r}" ${r === db.regime ? "selected" : ""}>${REGIME_LABEL[r]}</option>`).join("")}</select></td>
-      <td class="num">${db.n_pairs}</td><td class="num">${db.n_with_metadata}</td>
+      <td><select title="Used for records without a tectonic type in the flatfile">${rt.config.regimes.map((r) => `<option value="${r}" ${r === db.regime ? "selected" : ""}>${REGIME_LABEL[r]}</option>`).join("")}</select></td>
+      <td class="num">${db.n_pairs}</td><td>${esc(byReg)}</td>
+      <td class="num">${db.n_with_ts ?? db.n_pairs}</td><td class="num">${db.n_with_metadata}</td>
       <td class="hint">${notes}</td>
       <td><button class="icon-btn" title="Delete database">✕</button></td>`;
     tr.querySelector("input").onchange = (e) => {
@@ -300,7 +302,7 @@ function renderDatabases() {
     tr.querySelector("select").onchange = async (e) => {
       try { Object.assign(db, await api(`/api/databases/${db.id}`, {
         method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ regime: e.target.value }),
-      })); } catch (err) { notify(err.message); }
+      })); renderDatabases(); } catch (err) { notify(err.message); }
     };
     tr.querySelector("button").onclick = async () => {
       if (!(await askConfirm(`Delete database "${db.name}"? This removes its records from the server.`, "Delete"))) return;
@@ -313,22 +315,64 @@ function renderDatabases() {
   }
 }
 
+// Inspect a chosen flatfile: show recognised columns and let the user map
+// tectonic-type codes (e.g. NGA-Sub numeric flags) to regimes.
+rt.regimeMap = {};
+$("db-meta").onchange = async () => {
+  const f = $("db-meta").files[0];
+  const box = $("flatfile-report");
+  rt.regimeMap = {};
+  box.hidden = true;
+  if (!f) return;
+  if (!$("db-name").value) $("db-name").value = f.name.replace(/\.(csv|xlsx)$/i, "");
+  box.hidden = false;
+  box.innerHTML = `<span class="hint">Reading ${esc(f.name)}…</span>`;
+  const fd = new FormData();
+  fd.append("metadata", f);
+  try {
+    const rep = await api("/api/flatfile/inspect", { method: "POST", body: fd });
+    const cols = Object.entries(rep.columns).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("");
+    let html = `<h3>${rep.n_records} records · recognised columns</h3>
+      <div class="table-wrap"><table class="grid"><thead><tr><th>Field</th><th>Column in file</th></tr></thead><tbody>${cols}</tbody></table></div>`;
+    if (!rep.psa_periods) html += `<p class="hint">No spectral-acceleration columns found – records need time series.</p>`;
+    const vals = Object.entries(rep.regime_values || {});
+    if (vals.length) {
+      const opts = (sel) => `<option value="">Default regime</option>` + rt.config.regimes
+        .map((r) => `<option value="${r}" ${r === sel ? "selected" : ""}>${REGIME_LABEL[r]}</option>`).join("");
+      html += `<h3>Tectonic type (column “${esc(rep.columns.regime_raw)}”) → regime</h3>
+        <div class="table-wrap"><table class="grid"><thead><tr><th>Value</th><th>Records</th><th>Regime</th></tr></thead><tbody>
+        ${vals.map(([v, n]) => `<tr><td>${esc(v)}</td><td class="num">${n}</td><td><select data-v="${esc(v)}">${opts(rep.regime_guess[v])}</select></td></tr>`).join("")}
+        </tbody></table></div><p class="hint">Check the code meanings in the database documentation before importing.</p>`;
+    }
+    html += (rep.warnings || []).map((w) => `<div class="warnings"><div>⚠ ${esc(w)}</div></div>`).join("");
+    box.innerHTML = html;
+    box.querySelectorAll("select[data-v]").forEach((sel) => {
+      const upd = () => { if (sel.value) rt.regimeMap[sel.dataset.v] = sel.value; else delete rt.regimeMap[sel.dataset.v]; };
+      sel.onchange = upd; upd();
+    });
+  } catch (err) {
+    box.innerHTML = `<div class="warnings"><div>⚠ ${esc(err.message)}</div></div>`;
+  }
+};
+
 $("btn-upload-db").onclick = async () => {
-  const files = $("db-files").files;
-  if (!files.length) return notify("Choose .AT2 files or a .zip first.");
+  const files = $("db-files").files, meta = $("db-meta").files[0];
+  if (!files.length && !meta) return notify("Choose a flatfile and/or time-series files first.");
   const fd = new FormData();
   fd.append("name", $("db-name").value || "Database");
   fd.append("regime", $("db-regime").value);
   for (const f of files) fd.append("files", f);
-  if ($("db-meta").files[0]) fd.append("metadata", $("db-meta").files[0]);
+  if (meta) fd.append("metadata", meta);
+  if (Object.keys(rt.regimeMap).length) fd.append("regime_map", JSON.stringify(rt.regimeMap));
   const btn = $("btn-upload-db");
   btn.disabled = true;
-  $("upload-status").textContent = `Uploading ${files.length} file(s) and computing spectra…`;
+  $("upload-status").textContent = files.length ? `Uploading ${files.length} file(s) and computing spectra…` : "Reading flatfile…";
   try {
     const db = await api("/api/databases", { method: "POST", body: fd });
-    $("upload-status").textContent = `Added "${db.name}": ${db.n_pairs} records` + (db.n_warnings ? `, ${db.n_warnings} warning(s)` : "");
+    $("upload-status").textContent = `Added "${db.name}": ${db.n_pairs} records, ${db.n_with_ts} with time series` + (db.n_warnings ? `, ${db.n_warnings} warning(s)` : "");
     notify(`Database "${db.name}" added with ${db.n_pairs} records.`, "ok");
     $("db-files").value = ""; $("db-meta").value = ""; $("db-name").value = "";
+    $("flatfile-report").hidden = true; rt.regimeMap = {};
     await refreshDatabases();
   } catch (err) {
     $("upload-status").textContent = "";
@@ -394,6 +438,8 @@ function renderResults() {
     if (k === "candidates") return "Candidates";
     if (k === "no_pair") return "No H1/H2 pair";
     if (k === "sf_limits") return "Outside SF limits";
+    if (k === "no_spectrum") return "No spectrum for this measure / period range";
+    if (k === "luf") return "Tmax beyond usable period (1/LUF)";
     const c = rt.config.criteria.find((x) => `crit_${x.key}` === k);
     return c ? `Failed ${c.label.split(",")[0]}` : k;
   };
@@ -410,11 +456,12 @@ function renderResults() {
 const IM_COLS = ["pga", "pgv", "ia", "d595"];
 
 function renderResultsTable() {
-  const recs = shownRecords();
+  const all = shownRecords();
+  const recs = all.filter((r) => r.selected).concat(all.filter((r) => !r.selected));
   const imLabel = (k) => { const c = rt.config.criteria.find((x) => x.key === k); return `${c.label.split(", ").pop()} (${c.unit})`; };
   $("results-table").querySelector("thead").innerHTML = `<tr><th>Use</th><th>#</th><th>Regime</th><th>RSN</th>
     <th>Event</th><th>Year</th><th>Station</th><th>Mw</th><th>Rrup (km)</th><th>Vs30 (m/s)</th><th>Comp.</th>
-    <th>SF</th><th>Misfit (ln)</th>${IM_COLS.map((k) => `<th>${esc(imLabel(k))}<br><span class="hint">scaled</span></th>`).join("")}<th>Files</th></tr>`;
+    <th>SF</th><th>Misfit (ln)</th>${IM_COLS.map((k) => `<th>${esc(imLabel(k))}<br><span class="hint">scaled</span></th>`).join("")}<th>Time series</th><th>Files</th></tr>`;
   const tbody = $("results-table").querySelector("tbody");
   tbody.innerHTML = "";
   let altHeader = false;
@@ -423,7 +470,7 @@ function renderResultsTable() {
       altHeader = true;
       const g = document.createElement("tr");
       g.className = "group";
-      g.innerHTML = `<td colspan="${14 + IM_COLS.length}">Alternates (next best candidates)</td>`;
+      g.innerHTML = `<td colspan="${15 + IM_COLS.length}">Alternates (next best candidates)</td>`;
       tbody.appendChild(g);
     }
     const on = rt.included[r.id];
@@ -435,6 +482,7 @@ function renderResultsTable() {
       <td class="num">${fmt(r.vs30)}</td><td>${r.component}</td><td class="num"><b>${r.sf.toFixed(3)}</b></td>
       <td class="num">${r.misfit.toFixed(3)}</td>
       ${IM_COLS.map((k) => `<td class="num">${fmt(r.im_scaled[k])}</td>`).join("")}
+      <td>${r.has_ts === false ? `<span class="ts-no" title="Selected from flatfile spectra; download this record to use it">to download</span>` : `<span class="ts-yes">✓</span>`}</td>
       <td class="hint">${esc(r.files.join(", "))}</td>`;
     tr.querySelector("input").onchange = (e) => {
       rt.included[r.id] = e.target.checked;
@@ -448,7 +496,11 @@ function renderResultsTable() {
 
 function geoMean(arrays) {
   const n = arrays.length;
-  return arrays[0].map((_, j) => Math.exp(arrays.reduce((s, a) => s + Math.log(a[j]), 0) / n));
+  return arrays[0].map((_, j) => {
+    let s = 0;
+    for (const a of arrays) { if (!(a[j] > 0)) return null; s += Math.log(a[j]); }
+    return Math.exp(s / n);
+  });
 }
 function interpLogLog(x, xs, ys) {
   const lx = Math.log(x);
@@ -488,7 +540,7 @@ function renderResultsPlot() {
       line: { color: "#d62728", width: 3.5, dash: "dash" },
       hovertemplate: "T = %{x:.3f} s<br>Mean Sa = %{y:.3f} g<extra>Suite mean</extra>" });
     const tg = project.target.rows.filter((r) => r[0] > 0);
-    const ratios = T.map((t, j) => (t >= req.tmin && t <= req.tmax ? mean[j] / interpLogLog(t, tg.map((r) => r[0]), tg.map((r) => r[1])) : NaN))
+    const ratios = T.map((t, j) => (t >= req.tmin && t <= req.tmax && mean[j] ? mean[j] / interpLogLog(t, tg.map((r) => r[0]), tg.map((r) => r[1])) : NaN))
       .filter(Number.isFinite);
     if (ratios.length) {
       const lo = Math.min(...ratios), hi = Math.max(...ratios);
@@ -511,12 +563,22 @@ function renderResultsPlot() {
   }), PLOT_CONFIG);
 }
 
+$("btn-copy-rsn").onclick = () => {
+  const recs = shownRecords().filter((r) => rt.included[r.id]);
+  const rsns = [...new Set(recs.map((r) => r.rsn).filter((x) => x !== null && x !== undefined))];
+  if (!rsns.length) return notify("No ticked records with an RSN.");
+  const text = rsns.join(",");
+  const missing = recs.filter((r) => r.has_ts === false).length;
+  const done = () => notify(`Copied ${rsns.length} RSN(s)` + (missing ? ` – ${missing} still need their time series downloaded.` : "."), "ok");
+  try { navigator.clipboard.writeText(text).then(done, () => notify(`RSNs: ${text}`, "ok")); }
+  catch (_) { notify(`RSNs: ${text}`, "ok"); }
+};
 $("plot-regime").onchange = () => { rt.plotRegime = $("plot-regime").value; renderResultsTable(); renderResultsPlot(); };
 $("show-components").onchange = renderResultsPlot;
 
 $("btn-export").onclick = () => {
   const cols = ["selected", "regime", "rsn", "event", "year", "station", "mechanism", "mw", "rrup", "vs30",
-    "component", "sf", "misfit", ...rt.config.criteria.filter((c) => c.source === "im").map((c) => `${c.key}_scaled`), "files", "database"];
+    "component", "has_ts", "sf", "misfit", ...rt.config.criteria.filter((c) => c.source === "im").map((c) => `${c.key}_scaled`), "files", "database"];
   const lines = [cols.join(",")];
   for (const r of shownRecords()) {
     const vals = cols.map((c) => {

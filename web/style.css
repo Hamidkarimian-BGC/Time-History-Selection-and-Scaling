@@ -116,6 +116,12 @@ code { background: var(--chip); padding: 0 4px; border-radius: 3px; }
 .modal { background: var(--panel); color: var(--ink); border-radius: 10px; padding: 18px; max-width: 420px; width: 100%; box-shadow: var(--shadow); }
 .modal p { margin: 0 0 14px; }
 
+.flatfile-report { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 8px 0; background: var(--head); }
+.flatfile-report h3 { font-size: 13px; margin: 0 0 6px; }
+.flatfile-report table { margin-bottom: 8px; }
+.ts-yes { color: var(--ok); font-weight: 600; }
+.ts-no { color: var(--warn); }
+
 @media (max-width: 900px) {
   .target-grid, .mode-grid { grid-template-columns: 1fr; }
   header { flex-wrap: wrap; gap: 8px; }

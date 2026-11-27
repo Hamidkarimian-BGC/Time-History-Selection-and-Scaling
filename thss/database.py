@@ -1,167 +1,296 @@
-"""Ground-motion databases: pairing horizontal components, computing spectra
-and intensity measures once, and holding the results in memory."""
+"""Ground-motion databases.
+
+A database is a list of records.  Each record comes from a flatfile row
+and/or a pair of horizontal time-series files:
+
+* flatfile only    -> metadata and RotD50 spectrum from the flatfile; the
+                      time series can be downloaded later for the selected
+                      records (``has_ts = False``)
+* time series      -> H1, H2, geometric mean, RotD50 and RotD100 spectra and
+                      intensity measures computed here (``has_ts = True``)
+
+Spectra are stored on ``DEFAULT_PERIODS`` (NaN where not available).
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import re
+import shutil
 import uuid
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from .intensity import intensity_measures
-from .metadata import parse_metadata
-from .records import Record, parse_at2
-from .spectra import default_periods, pair_spectra
+from .metadata import Flatfile, parse_flatfile, read_rows, read_rows_path
+from .records import parse_record
+from .spectra import DEFAULT_PERIODS, pair_spectra, response_spectrum
 
 REGIMES = ("crustal", "interface", "intraslab")
-CACHE_VERSION = 1
-_VERTICAL = re.compile(r"(^|[-_.])(UP|DWN|DN|DOWN|V|Z|VER|VERT|HNZ|BHZ)$", re.IGNORECASE)
-_RSN = re.compile(r"RSN\s*(\d+)", re.IGNORECASE)
+CACHE_VERSION = 2
+TS_EXTENSIONS = (".at2", ".txt", ".acc", ".dat", ".asc")
+_VERTICAL = re.compile(r"(^|[-_.])(UP|DWN|DN|DOWN|V|Z|VER|VERT|HNZ|BHZ|HHZ)$", re.IGNORECASE)
+DEFAULT_RSN_REGEX = r"RSN\s*(\d+)"
+_IM_KEYS = ("pga", "pgv", "pgd", "ia", "d575", "d595", "cav")
 
 
 @dataclass
 class PairEntry:
-    """A processed horizontal pair (or a lone component if unpaired)."""
+    """One record (a horizontal pair, or a lone component)."""
 
     id: str
-    h1: str
+    h1: str | None
     h2: str | None
-    dt: float
-    npts: int
+    dt: float | None
+    npts: int | None
     meta: dict
-    spectra: dict           # h1, h2, geomean, rotd50, rotd100 -> PSA (g) on PERIODS
-    im: dict                # {"h1": {...}, "h2": {...}}
+    spectra: dict            # measure -> PSA (g) on DEFAULT_PERIODS (float32, NaN = n/a)
+    im: dict                 # {"h1": {...}, "h2": {...}} from time series, else {}
+    regime: str | None = None  # from the flatfile; None -> database default
+    has_ts: bool = False
 
     def summary(self) -> dict:
-        return {"id": self.id, "h1": self.h1, "h2": self.h2, "dt": self.dt,
-                "npts": self.npts, **self.meta}
+        return {"id": self.id, "h1": self.h1, "h2": self.h2, "dt": self.dt, "npts": self.npts,
+                "regime": self.regime, "has_ts": self.has_ts,
+                **{k: v for k, v in self.meta.items() if not isinstance(v, np.ndarray)}}
 
 
 @dataclass
 class Database:
     id: str
     name: str
-    regime: str
+    regime: str               # default regime for records without a classification
     pairs: list[PairEntry] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     damping: float = 0.05
+    flatfile_report: dict | None = None
+    source: dict | None = None  # where an imported database's files live
 
     def summary(self) -> dict:
         n_meta = sum(1 for p in self.pairs if "mw" in p.meta)
+        by_regime: dict[str, int] = {}
+        for p in self.pairs:
+            r = p.regime or self.regime
+            by_regime[r] = by_regime.get(r, 0) + 1
         return {"id": self.id, "name": self.name, "regime": self.regime,
                 "n_pairs": len(self.pairs), "n_with_metadata": n_meta,
+                "n_with_ts": sum(p.has_ts for p in self.pairs),
+                "n_by_regime": by_regime,
+                "has_record_regimes": any(p.regime for p in self.pairs),
+                "flatfile": self.flatfile_report,
                 "warnings": self.warnings[:50], "n_warnings": len(self.warnings)}
 
 
+# ---------------------------------------------------------------- helpers
 def _is_vertical(stem: str) -> bool:
     return bool(_VERTICAL.search(stem))
 
 
-def _group_key(stem: str) -> str:
-    m = _RSN.search(stem)
+def _stem(name: str) -> str:
+    """File name without folders and without a time-series extension.
+    (PEER names contain dots, e.g. RSN6_IMPVALL.I_I-ELC180.AT2, so only known
+    extensions are removed.)"""
+    base = re.split(r"[\\/]", str(name))[-1]
+    for ext in TS_EXTENSIONS:
+        if base.lower().endswith(ext):
+            return base[: -len(ext)]
+    return base
+
+
+def _group_key(stem: str, rsn_rx: re.Pattern) -> str:
+    m = rsn_rx.search(stem)
     if m:
         return f"RSN{int(m.group(1))}"
     return re.split(r"[-_.](?=[^-_.]*$)", stem)[0]
 
 
-def _rsn_of(stem: str) -> int | None:
-    m = _RSN.search(stem)
-    return int(m.group(1)) if m else None
+def _load(src) -> str:
+    return Path(src).read_text(errors="replace") if isinstance(src, Path) else src
 
 
+def _process(task):
+    """Compute spectra and IMs for one record (runs in worker processes)."""
+    key1, src1, key2, src2, damping = task
+    try:
+        r1 = parse_record(_load(src1), name=key1)
+        r2 = parse_record(_load(src2), name=key2) if src2 is not None else None
+    except ValueError as exc:
+        return None, f"{key1}: {exc}"
+    if r2 is not None and not np.isclose(r1.dt, r2.dt):
+        return None, f"{r1.name}/{r2.name}: different time steps - skipped."
+    if r2 is not None:
+        spec = pair_spectra(r1.acc, r2.acc, r1.dt, DEFAULT_PERIODS, damping)
+        spec.pop("period")
+        im = {"h1": intensity_measures(r1.acc, r1.dt), "h2": intensity_measures(r2.acc, r2.dt)}
+    else:
+        spec = {"h1": response_spectrum(r1.acc, r1.dt, DEFAULT_PERIODS, damping)["psa"]}
+        im = {"h1": intensity_measures(r1.acc, r1.dt)}
+    spec = {k: np.asarray(v, dtype=np.float32) for k, v in spec.items()}
+    event = r1.meta.get("description", "").split(",")[0].strip() or None
+    units = "assumed g" if "units_assumed" in r1.meta else None
+    return {"spec": spec, "im": im, "dt": r1.dt, "npts": max(r1.npts, r2.npts if r2 else 0),
+            "event": event, "units": units}, None
+
+
+def _flatfile_spectrum(ff: Flatfile, psa: np.ndarray) -> np.ndarray:
+    """Log-log interpolate a flatfile PSA row onto DEFAULT_PERIODS."""
+    ok = np.isfinite(psa) & (psa > 0)
+    out = np.full(DEFAULT_PERIODS.size, np.nan, dtype=np.float32)
+    if ok.sum() < 2:
+        return out
+    T, S = ff.periods[ok], psa[ok]
+    inside = (DEFAULT_PERIODS >= T.min()) & (DEFAULT_PERIODS <= T.max())
+    out[inside] = np.exp(np.interp(np.log(DEFAULT_PERIODS[inside]), np.log(T), np.log(S)))
+    return out
+
+
+# ----------------------------------------------------------------- build
 def build_database(
     name: str,
     regime: str,
-    files: dict[str, str],
-    metadata_text: str | None = None,
+    files: dict[str, str | Path],
+    metadata: str | bytes | Flatfile | None = None,
     damping: float = 0.05,
     db_id: str | None = None,
+    regime_map: dict[str, str] | None = None,
+    rsn_regex: str = DEFAULT_RSN_REGEX,
+    workers: int = 1,
+    metadata_filename: str = "",
+    progress=None,
 ) -> Database:
-    """Create a database from ``{filename: AT2 text}`` and optional metadata."""
+    """Create a database.
+
+    ``files`` maps file names to their text or to a ``Path`` (read lazily).
+    ``metadata`` is a flatfile (CSV text, Excel/CSV bytes, or parsed ``Flatfile``).
+    Records are matched to files by RSN in the file name (``rsn_regex``) or by
+    the H1/H2 file-name columns of the flatfile.
+    """
     if regime not in REGIMES:
         raise ValueError(f"Regime must be one of {REGIMES}.")
     db = Database(id=db_id or uuid.uuid4().hex[:10], name=name, regime=regime, damping=damping)
+    rsn_rx = re.compile(rsn_regex, re.IGNORECASE)
 
-    records: dict[str, Record] = {}
-    for fname, text in files.items():
-        stem = Path(fname).stem
+    ff: Flatfile | None = None
+    if isinstance(metadata, Flatfile):
+        ff = metadata
+    elif metadata:
         try:
-            records[stem.upper()] = parse_at2(text, name=stem)
-        except ValueError as exc:
-            db.warnings.append(f"{fname}: {exc}")
-
-    meta_rows: list[dict] = []
-    if metadata_text:
-        try:
-            meta_rows = parse_metadata(metadata_text)
+            ff = parse_flatfile(read_rows(metadata, metadata_filename), regime_map)
         except ValueError as exc:
             db.warnings.append(f"metadata: {exc}")
+    if ff is not None:
+        db.flatfile_report = ff.report()
+        db.warnings.extend(ff.warnings)
 
-    # 1) pairs defined explicitly by file names in the metadata
-    groups: list[tuple[str, str | None, dict]] = []
+    # index time-series files (horizontal only)
+    stems = {_stem(f).upper(): (f, src) for f, src in files.items()}
+    by_rsn: dict[int, list[str]] = {}
+    for k in stems:
+        if _is_vertical(k):
+            continue
+        m = rsn_rx.search(k)
+        if m:
+            by_rsn.setdefault(int(m.group(1)), []).append(k)
     used: set[str] = set()
-    meta_by_rsn = {m["rsn"]: m for m in meta_rows if "rsn" in m}
-    for m in meta_rows:
-        if "h1file" in m and "h2file" in m:
-            k1, k2 = Path(m["h1file"]).stem.upper(), Path(m["h2file"]).stem.upper()
-            if k1 in records and k2 in records:
-                groups.append((k1, k2, m))
-                used |= {k1, k2}
-    # 2) remaining files paired by RSN / file-name stem
-    by_key: dict[str, list[str]] = {}
-    for k, rec in records.items():
-        if k in used or _is_vertical(rec.name):
-            continue
-        by_key.setdefault(_group_key(rec.name), []).append(k)
-    for key, ks in sorted(by_key.items()):
-        ks.sort()
-        rsn = _rsn_of(records[ks[0]].name)
-        meta = dict(meta_by_rsn.get(rsn, {})) if rsn is not None else {}
-        if rsn is not None:
-            meta.setdefault("rsn", rsn)
-        if len(ks) == 2:
-            groups.append((ks[0], ks[1], meta))
-        else:
-            db.warnings.append(f"{key}: found {len(ks)} horizontal file(s); expected 2 "
-                               "- used as single components only.")
-            for k in ks:
-                groups.append((k, None, meta))
 
-    T = default_periods()
-    for k1, k2, meta in groups:
-        r1 = records[k1]
-        r2 = records[k2] if k2 else None
-        if r2 is not None and not np.isclose(r1.dt, r2.dt):
-            db.warnings.append(f"{r1.name}/{r2.name}: different time steps - skipped.")
-            continue
-        meta = {k: v for k, v in meta.items() if k not in {"h1file", "h2file", "vfile"}}
-        meta.setdefault("event", r1.meta.get("description", "").split(",")[0].strip() or None)
-        if r2 is not None:
-            spec = pair_spectra(r1.acc, r2.acc, r1.dt, T, damping)
-            im = {"h1": intensity_measures(r1.acc, r1.dt),
-                  "h2": intensity_measures(r2.acc, r2.dt)}
+    def pick_pair(keys: list[str], label: str) -> tuple[str, str | None]:
+        keys = sorted(keys)
+        if len(keys) > 2:
+            db.warnings.append(f"{label}: {len(keys)} horizontal files; the first two are used.")
+        return keys[0], (keys[1] if len(keys) > 1 else None)
+
+    # 1) one record per flatfile row
+    plan: list[tuple[dict, str | None, str | None]] = []  # (meta, key1, key2)
+    for rec in (ff.records if ff else []):
+        meta = dict(rec)
+        k1 = k2 = None
+        f1, f2 = meta.get("h1file"), meta.get("h2file")
+        if f1 and f2 and _stem(f1).upper() in stems and _stem(f2).upper() in stems:
+            k1, k2 = _stem(f1).upper(), _stem(f2).upper()
+        elif meta.get("rsn") in by_rsn:
+            k1, k2 = pick_pair(by_rsn[meta["rsn"]], f"RSN{meta['rsn']}")
+        for k in (k1, k2):
+            if k:
+                used.add(k)
+        plan.append((meta, k1, k2))
+
+    # 2) files that no flatfile row claimed
+    groups: dict[str, list[str]] = {}
+    for k in stems:
+        if k not in used and not _is_vertical(k):
+            groups.setdefault(_group_key(k, rsn_rx), []).append(k)
+    for gk, ks in sorted(groups.items()):
+        m = rsn_rx.search(ks[0])
+        meta = {"rsn": int(m.group(1))} if m else {}
+        if len(ks) == 1:
+            db.warnings.append(f"{gk}: only one horizontal file - used as a single component.")
+        k1, k2 = pick_pair(ks, gk)
+        plan.append((meta, k1, k2))
+
+    # 3) process time series (in parallel for big imports)
+    tasks = [(_stem(stems[k1][0]), stems[k1][1],
+              _stem(stems[k2][0]) if k2 else None, stems[k2][1] if k2 else None, damping)
+             for _, k1, k2 in plan if k1]
+    results = []
+    if workers > 1 and len(tasks) > 20:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for i, res in enumerate(ex.map(_process, tasks, chunksize=8)):
+                results.append(res)
+                if progress:
+                    progress(i + 1, len(tasks))
+    else:
+        for i, t in enumerate(tasks):
+            results.append(_process(t))
+            if progress:
+                progress(i + 1, len(tasks))
+    it = iter(results)
+    skipped = 0
+
+    for meta, k1, k2 in plan:
+        psa = meta.pop("psa", None)
+        reg = meta.pop("regime", None)
+        meta.pop("regime_raw", None)
+        h1name = _stem(stems[k1][0]) if k1 else _stem(meta["h1file"]) if meta.get("h1file") else None
+        h2name = _stem(stems[k2][0]) if k2 else _stem(meta["h2file"]) if meta.get("h2file") else None
+        for f in ("h1file", "h2file", "vfile"):
+            meta.pop(f, None)
+        entry = PairEntry(id=f"{db.id}:{len(db.pairs)}", h1=h1name, h2=h2name, dt=None, npts=None,
+                          meta=meta, spectra={}, im={}, regime=reg)
+        if k1:
+            res, warn = next(it)
+            if warn:
+                db.warnings.append(warn)
+            if res:
+                entry.spectra, entry.im = res["spec"], res["im"]
+                entry.dt, entry.npts, entry.has_ts = res["dt"], res["npts"], True
+                if res["units"]:
+                    meta["units"] = res["units"]
+                if not meta.get("event") and res["event"]:
+                    meta["event"] = res["event"]
+        if psa is not None and "rotd50" not in entry.spectra:
+            entry.spectra["rotd50"] = _flatfile_spectrum(ff, psa)
+        if entry.spectra or entry.has_ts:
+            db.pairs.append(entry)
         else:
-            from .spectra import response_spectrum
-            sa = response_spectrum(r1.acc, r1.dt, T, damping)["psa"]
-            spec = {"h1": sa}
-            im = {"h1": intensity_measures(r1.acc, r1.dt)}
-        db.pairs.append(PairEntry(
-            id=f"{db.id}:{len(db.pairs)}", h1=r1.name, h2=r2.name if r2 else None,
-            dt=r1.dt, npts=max(r1.npts, r2.npts if r2 else 0), meta=meta,
-            spectra={k: v for k, v in spec.items() if k != "period"}, im=im,
-        ))
+            skipped += 1
+    if skipped:
+        db.warnings.append(f"{skipped} flatfile row(s) have neither time series nor spectra "
+                           "and were not added.")
     return db
 
 
+# --------------------------------------------------------------- registry
 class Registry:
     """In-memory store of databases, optionally persisted under ``root``.
 
-    Layout on disk: ``root/<db_id>/database.json`` (+ ``*.AT2``, optional
-    ``metadata.csv``) and a ``_processed.pkl`` cache of computed spectra.
+    ``root/<db_id>/database.json`` holds the name, default regime and (for
+    imported databases) where the source files live; uploaded files are
+    stored in the same folder.  ``_processed.pkl`` caches computed spectra.
     """
 
     def __init__(self, root: Path | None = None):
@@ -187,27 +316,60 @@ class Registry:
                         continue
                 except Exception:  # noqa: BLE001 - rebuild on any cache problem
                     pass
-            files = {p.name: p.read_text(errors="replace")
-                     for p in d.iterdir() if p.suffix.lower() == ".at2"}
-            meta = d / "metadata.csv"
-            db = build_database(info["name"], info["regime"], files,
-                                meta.read_text(errors="replace") if meta.exists() else None,
-                                db_id=d.name)
+            src = info.get("source")
+            if src:
+                db = import_folder(info["name"], info["regime"], src.get("records_dir"),
+                                   src.get("flatfile"), regime_map=src.get("regime_map"),
+                                   rsn_regex=src.get("rsn_regex", DEFAULT_RSN_REGEX),
+                                   db_id=d.name, workers=os.cpu_count() or 1)
+            else:
+                files = {p.name: p for p in d.iterdir() if p.suffix.lower() in TS_EXTENSIONS}
+                meta = next((p for p in d.iterdir() if p.name.startswith("metadata.")), None)
+                db = build_database(info["name"], info["regime"], files,
+                                    meta.read_bytes() if meta else None,
+                                    metadata_filename=meta.name if meta else "",
+                                    regime_map=info.get("regime_map"), db_id=d.name)
             self.dbs[db.id] = db
-            cache.write_bytes(pickle.dumps((CACHE_VERSION, db)))
+            self._save_cache(db)
 
-    def add(self, name, regime, files, metadata_text=None) -> Database:
-        db = build_database(name, regime, files, metadata_text)
+    def _save_cache(self, db: Database):
+        if self.root:
+            (self.root / db.id / "_processed.pkl").write_bytes(pickle.dumps((CACHE_VERSION, db)))
+
+    def _write_info(self, db: Database, extra: dict | None = None):
+        if not self.root:
+            return
+        d = self.root / db.id
+        d.mkdir(exist_ok=True)
+        info = {"name": db.name, "regime": db.regime}
+        old = d / "database.json"
+        if old.exists():
+            info = {**json.loads(old.read_text()), **info}
+        info.update(extra or {})
+        old.write_text(json.dumps(info, indent=2))
+
+    def add(self, name, regime, files, metadata=None, metadata_filename="",
+            regime_map=None) -> Database:
+        db = build_database(name, regime, files, metadata, regime_map=regime_map,
+                            metadata_filename=metadata_filename)
         self.dbs[db.id] = db
         if self.root:
             d = self.root / db.id
             d.mkdir()
             for fname, text in files.items():
-                (d / Path(fname).name).write_text(text)
-            if metadata_text:
-                (d / "metadata.csv").write_text(metadata_text)
-            (d / "database.json").write_text(json.dumps({"name": name, "regime": regime}))
-            (d / "_processed.pkl").write_bytes(pickle.dumps((CACHE_VERSION, db)))
+                (d / Path(fname).name).write_text(_load(text))
+            if metadata:
+                ext = Path(metadata_filename).suffix.lower() or ".csv"
+                data = metadata if isinstance(metadata, bytes) else metadata.encode()
+                (d / f"metadata{ext}").write_bytes(data)
+            self._write_info(db, {"regime_map": regime_map} if regime_map else None)
+            self._save_cache(db)
+        return db
+
+    def add_imported(self, db: Database) -> Database:
+        self.dbs[db.id] = db
+        self._write_info(db, {"source": db.source})
+        self._save_cache(db)
         return db
 
     def update(self, db_id, name=None, regime=None) -> Database:
@@ -219,12 +381,29 @@ class Registry:
         if name is not None:
             db.name = name
         if self.root and (self.root / db_id).exists():
-            (self.root / db_id / "database.json").write_text(
-                json.dumps({"name": db.name, "regime": db.regime}))
+            self._write_info(db)
         return db
 
     def remove(self, db_id):
         self.dbs.pop(db_id)
         if self.root and (self.root / db_id).exists():
-            import shutil
-            shutil.rmtree(self.root / db_id)
+            shutil.rmtree(self.root / db_id)  # imported source files are never touched
+
+
+# ----------------------------------------------------------------- import
+def import_folder(name: str, regime: str, records_dir: str | None, flatfile: str | None,
+                  regime_map: dict[str, str] | None = None, rsn_regex: str = DEFAULT_RSN_REGEX,
+                  db_id: str | None = None, workers: int = 1, progress=None) -> Database:
+    """Index a downloaded database (records folder and/or flatfile) in place."""
+    files: dict[str, Path] = {}
+    if records_dir:
+        for p in Path(records_dir).rglob("*"):
+            if p.is_file() and p.suffix.lower() in TS_EXTENSIONS:
+                files[p.name] = p
+    ff = parse_flatfile(read_rows_path(flatfile), regime_map) if flatfile else None
+    db = build_database(name, regime, files, ff, db_id=db_id, regime_map=regime_map,
+                        rsn_regex=rsn_regex, workers=workers, progress=progress)
+    db.source = {"records_dir": str(Path(records_dir).resolve()) if records_dir else None,
+                 "flatfile": str(Path(flatfile).resolve()) if flatfile else None,
+                 "regime_map": regime_map, "rsn_regex": rsn_regex}
+    return db
