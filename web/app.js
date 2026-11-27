@@ -556,6 +556,23 @@ $("open-project").onchange = async (e) => {
 // ------------------------------------------------------------------ init
 onThemeChange(() => { renderTargetPlot(); renderResultsPlot(); });
 
+// Theme: "auto" follows the system; "light"/"dark" set data-theme on <html>.
+const THEME_KEY = "thss.theme";
+const THEMES = ["auto", "light", "dark"];
+function applyTheme(t) {
+  if (t === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", t);
+  $("btn-theme").textContent = `Theme: ${t[0].toUpperCase()}${t.slice(1)}`;
+}
+let theme = "auto";
+try { theme = THEMES.includes(localStorage.getItem(THEME_KEY)) ? localStorage.getItem(THEME_KEY) : "auto"; } catch (_) { /* ignore */ }
+applyTheme(theme);
+$("btn-theme").onclick = () => {
+  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+  try { localStorage.setItem(THEME_KEY, theme); } catch (_) { /* ignore */ }
+  applyTheme(theme);
+};
+
 function renderAll() {
   renderTargetTable();
   renderTargetPlot();

@@ -16,7 +16,7 @@ import thss  # noqa: E402
 from thss.database import REGIMES  # noqa: E402
 from thss.selection import CRITERIA, MEASURES  # noqa: E402
 
-PLOTLY = "https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js"
+PLOTLY = ROOT / "demo" / "vendor" / "plotly-basic.min.js"  # inlined: no CDN dependency
 EXTRA_CSS = """
 .demo-banner { background: var(--accent-soft); color: var(--ink); border-bottom: 1px solid var(--line);
   font-size: 13px; padding-block: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px));
@@ -34,7 +34,7 @@ def build(out: Path) -> Path:
         "<title>Time History Selection &amp; Scaling</title>",
         '<meta name="claude:viewport-fit-sides" content="cover">',
         f"<style>\n{(ROOT / 'web' / 'style.css').read_text()}\n{EXTRA_CSS}</style>",
-        f'<script src="{PLOTLY}"></script>',
+        "<script>\n" + PLOTLY.read_text().replace("</script", "<\\/script") + "\n</script>",
         body,
         f"<script>window.THSS_CONFIG = {json.dumps(cfg)};</script>",
         f"<script>\n{(ROOT / 'demo' / 'engine.js').read_text()}\n</script>",
