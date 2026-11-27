@@ -57,6 +57,48 @@ const fmt = (v, d = 3) => {
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
+// ------------------------------------------------- messages & confirmation
+function notify(msg, kind = "error") {
+  let box = $("toasts");
+  if (!box) { box = document.createElement("div"); box.id = "toasts"; document.body.appendChild(box); }
+  const t = document.createElement("div");
+  t.className = `toast ${kind}`;
+  t.setAttribute("role", kind === "error" ? "alert" : "status");
+  t.textContent = msg;
+  t.onclick = () => t.remove();
+  box.appendChild(t);
+  setTimeout(() => t.remove(), kind === "error" ? 8000 : 4000);
+}
+function askConfirm(msg, okLabel = "OK") {
+  return new Promise((resolve) => {
+    const wrap = document.createElement("div");
+    wrap.className = "modal-backdrop";
+    wrap.innerHTML = `<div class="modal" role="dialog" aria-modal="true"><p></p>
+      <div class="row gap end"><button class="btn ghost small" data-v="0">Cancel</button>
+      <button class="btn small" data-v="1"></button></div></div>`;
+    wrap.querySelector("p").textContent = msg;
+    wrap.querySelector('[data-v="1"]').textContent = okLabel;
+    const done = (v) => { wrap.remove(); resolve(v); };
+    wrap.addEventListener("click", (e) => { if (e.target === wrap) done(false); });
+    wrap.querySelectorAll("button").forEach((b) => (b.onclick = () => done(b.dataset.v === "1")));
+    document.body.appendChild(wrap);
+    wrap.querySelector('[data-v="1"]').focus();
+  });
+}
+
+// ------------------------------------------------------- plot theming
+const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+function themed(layout) {
+  const ink = cssVar("--ink"), grid = cssVar("--line"), axis = (a) => ({ gridcolor: grid, zerolinecolor: grid, linecolor: grid, ...a });
+  return { ...layout, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    font: { color: ink, family: "system-ui, -apple-system, Segoe UI, sans-serif" },
+    xaxis: axis(layout.xaxis), yaxis: axis(layout.yaxis) };
+}
+function onThemeChange(fn) {
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", fn);
+  new MutationObserver(fn).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, opts);
   const body = await res.json().catch(() => ({}));
@@ -126,25 +168,25 @@ function targetTrace(extra = {}) {
   const rows = project.target.rows.filter((r) => r[0] > 0);
   return {
     x: rows.map((r) => r[0]), y: rows.map((r) => r[1]), name: "Target", mode: "lines+markers",
-    line: { color: "#111", width: 3 }, marker: { size: 5 },
+    line: { color: cssVar("--ink"), width: 3 }, marker: { size: 5 },
     hovertemplate: "T = %{x:.3f} s<br>Sa = %{y:.3f} g<extra>Target</extra>", ...extra,
   };
 }
 
 function renderTargetPlot() {
   const pga = project.target.rows.find((r) => r[0] === 0);
-  Plotly.react("plot-target", project.target.rows.length ? [targetTrace()] : [], {
+  Plotly.react("plot-target", project.target.rows.length ? [targetTrace()] : [], themed({
     margin: { l: 60, r: 20, t: 36, b: 50 },
     title: { text: "Target spectrum" + (pga ? ` (PGA = ${fmt(pga[1])} g, T = 0 not shown on log axis)` : ""), font: { size: 13 } },
     xaxis: { title: "Period (s)", type: "log" },
     yaxis: { title: "Sa (g)", type: $("target-logy").checked ? "log" : "linear", rangemode: "tozero" },
     showlegend: false,
-  }, PLOT_CONFIG);
+  }), PLOT_CONFIG);
 }
 
 $("btn-apply-paste").onclick = () => {
   const rows = parsePasted($("paste-box").value);
-  if (!rows.length) return alert("No numeric (Period, Sa) pairs found in the pasted text.");
+  if (!rows.length) return notify("No numeric (Period, Sa) pairs found in the pasted text.");
   setTarget(rows);
   $("paste-box").value = "";
   setStatus(`Target spectrum: ${project.target.rows.length} points`);
@@ -155,7 +197,7 @@ $("btn-add-row").onclick = () => {
   setTarget(project.target.rows);
 };
 $("btn-example").onclick = () => setTarget(EXAMPLE_TARGET.map((r) => [...r]));
-$("btn-clear-target").onclick = () => confirm("Clear the target spectrum?") && setTarget([]);
+$("btn-clear-target").onclick = async () => (await askConfirm("Clear the target spectrum?", "Clear")) && setTarget([]);
 $("target-logy").onchange = renderTargetPlot;
 // Pasting directly onto the table also works
 $("target-table").addEventListener("paste", (e) => {
@@ -258,10 +300,10 @@ function renderDatabases() {
     tr.querySelector("select").onchange = async (e) => {
       try { Object.assign(db, await api(`/api/databases/${db.id}`, {
         method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ regime: e.target.value }),
-      })); } catch (err) { alert(err.message); }
+      })); } catch (err) { notify(err.message); }
     };
     tr.querySelector("button").onclick = async () => {
-      if (!confirm(`Delete database "${db.name}" from the server?`)) return;
+      if (!(await askConfirm(`Delete database "${db.name}"? This removes its records from the server.`, "Delete"))) return;
       await api(`/api/databases/${db.id}`, { method: "DELETE" });
       delete project.scaling.dbInclude[db.id];
       saveProject();
@@ -273,7 +315,7 @@ function renderDatabases() {
 
 $("btn-upload-db").onclick = async () => {
   const files = $("db-files").files;
-  if (!files.length) return alert("Choose .AT2 files or a .zip first.");
+  if (!files.length) return notify("Choose .AT2 files or a .zip first.");
   const fd = new FormData();
   fd.append("name", $("db-name").value || "Database");
   fd.append("regime", $("db-regime").value);
@@ -285,11 +327,12 @@ $("btn-upload-db").onclick = async () => {
   try {
     const db = await api("/api/databases", { method: "POST", body: fd });
     $("upload-status").textContent = `Added "${db.name}": ${db.n_pairs} records` + (db.n_warnings ? `, ${db.n_warnings} warning(s)` : "");
+    notify(`Database "${db.name}" added with ${db.n_pairs} records.`, "ok");
     $("db-files").value = ""; $("db-meta").value = ""; $("db-name").value = "";
     await refreshDatabases();
   } catch (err) {
     $("upload-status").textContent = "";
-    alert(err.message);
+    notify(err.message);
   } finally {
     btn.disabled = false;
   }
@@ -299,7 +342,7 @@ $("btn-upload-db").onclick = async () => {
 $("btn-run").onclick = async () => {
   const s = project.scaling;
   const rows = project.target.rows;
-  if (rows.filter((r) => r[0] > 0).length < 2) return alert("Define a target spectrum on the Input Parameters tab first.");
+  if (rows.filter((r) => r[0] > 0).length < 2) return notify("Define a target spectrum on the Input Parameters tab first.");
   const body = {
     target: { periods: rows.map((r) => r[0]), sa: rows.map((r) => r[1]) },
     criteria: Object.entries(project.criteria).map(([key, c]) => ({ key, ...c })),
@@ -321,7 +364,7 @@ $("btn-run").onclick = async () => {
     renderResults();
   } catch (err) {
     $("run-status").textContent = "";
-    alert(err.message);
+    notify(err.message);
   } finally {
     $("btn-run").disabled = false;
   }
@@ -457,7 +500,7 @@ function renderResultsPlot() {
   }
   $("suite-summary").innerHTML = summary;
   traces.unshift(targetTrace({ mode: "lines" }));
-  Plotly.react("plot-results", traces, {
+  Plotly.react("plot-results", traces, themed({
     margin: { l: 60, r: 20, t: 20, b: 50 },
     xaxis: { title: "Period (s)", type: "log" },
     yaxis: { title: `Sa (g) – ${matchName}` },
@@ -465,7 +508,7 @@ function renderResultsPlot() {
       fillcolor: "rgba(31,111,235,0.07)", line: { width: 0 }, layer: "below" }],
     legend: { font: { size: 11 } },
     hovermode: "closest",
-  }, PLOT_CONFIG);
+  }), PLOT_CONFIG);
 }
 
 $("plot-regime").onchange = () => { rt.plotRegime = $("plot-regime").value; renderResultsTable(); renderResultsPlot(); };
@@ -506,11 +549,13 @@ $("open-project").onchange = async (e) => {
     saveProject();
     renderAll();
     setStatus(`Opened ${f.name}`);
-  } catch (err) { alert(err.message); }
+  } catch (err) { notify(err.message); }
   e.target.value = "";
 };
 
 // ------------------------------------------------------------------ init
+onThemeChange(() => { renderTargetPlot(); renderResultsPlot(); });
+
 function renderAll() {
   renderTargetTable();
   renderTargetPlot();

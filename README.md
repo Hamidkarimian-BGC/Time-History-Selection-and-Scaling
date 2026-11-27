@@ -99,3 +99,17 @@ Mount a persistent volume there when deploying.
 
 Fling-step option · vertical component · spectral matching · target spectrum
 from UHRS including directivity · export of scaled time histories.
+
+## Browser-only demo
+
+`demo/` builds a single self-contained HTML page that runs without the Python
+server, for sharing previews. It reuses `web/` unchanged and swaps the API for
+`demo/engine.js`, a JavaScript port of the engine, preloaded with synthetic
+records (stochastic point-source motions, clearly labelled as synthetic).
+
+```bash
+python demo/build_demo.py          # -> demo/dist/thss_demo.html
+python demo/verify_engine.py       # checks the JS port against the Python engine
+```
+
+The Python package remains the reference implementation.
