@@ -18,7 +18,7 @@ import json
 import os
 import re
 import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from loguru import logger
@@ -168,7 +168,3 @@ class SourceLoader:
                     }
                 )
         return out
-
-    def as_dict(self) -> list[dict]:
-        """The entries and their status, for logs and checks."""
-        return [{**asdict(e), **self.status[e.id]} for e in self.entries]
