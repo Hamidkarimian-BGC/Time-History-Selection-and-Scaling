@@ -147,6 +147,7 @@ class Database:
         warnings: Problems found while building it.
         flatfile_report: How the flatfile was read (see ``Flatfile.report``).
         source: For imported databases, where the files live (never copied or changed).
+        managed: Built in (listed in the sources file); can't be changed or deleted from the page.
     """
 
     id: str
@@ -156,6 +157,7 @@ class Database:
     warnings: list[str] = field(default_factory=list)
     flatfile_report: dict | None = None
     source: dict | None = None
+    managed: bool = False
 
     def summary(self) -> dict:
         """Counts and warnings, for the databases table."""
@@ -171,6 +173,8 @@ class Database:
             "n_with_metadata": sum(1 for r in self.records if "mw" in r.meta),
             "n_with_time_series": sum(r.has_time_series for r in self.records),
             "n_by_regime": by_regime,
+            "managed": self.managed,
+            "status": "ready",
             "flatfile": self.flatfile_report,
             "warnings": self.warnings[:50],
             "n_warnings": len(self.warnings),
@@ -504,9 +508,10 @@ class Registry:
             self.root.mkdir(parents=True, exist_ok=True)
             for folder in sorted(p for p in self.root.iterdir() if (p / "database.json").exists()):
                 db = self._load(folder)
-                self.dbs[db.id] = db
+                if db is not None:
+                    self.dbs[db.id] = db
 
-    def _load(self, folder: Path) -> Database:
+    def _load(self, folder: Path) -> Database | None:
         info = json.loads((folder / "database.json").read_text())
         cache = folder / "_processed.pkl"
         if cache.exists():
@@ -518,6 +523,8 @@ class Registry:
                 if version == CACHE_VERSION:
                     db.name, db.regime = info["name"], info["regime"]
                     return db
+        if info.get("managed"):
+            return None  # built-in: the source loader imports it again in the background
         spec = DatabaseSpec(
             info["name"], info["regime"], info.get("regime_map"), info.get("rsn_regex", DEFAULT_RSN_REGEX)
         )
@@ -590,6 +597,20 @@ class Registry:
         self._save_cache(db)
         return db
 
+    def replace_managed(self, db: Database) -> None:
+        """Store (or replace) a built-in database imported by the source loader.
+
+        Args:
+            db: The database, with ``managed`` set.
+        """
+        self.dbs[db.id] = db
+        self._write_info(db, {"source": db.source, "managed": True})
+        self._save_cache(db)
+
+    def _check_editable(self, db_id: str) -> None:
+        if self.dbs[db_id].managed:
+            raise ValueError(f"{self.dbs[db_id].name} is a built-in database; it is set up in the app's sources file.")
+
     def update(self, db_id: str, name: str | None = None, regime: str | None = None) -> Database:
         """Rename a database or change its default regime.
 
@@ -602,8 +623,9 @@ class Registry:
             The updated database.
 
         Raises:
-            ValueError: If the regime is not crustal, interface or intraslab.
+            ValueError: If the regime is not crustal, interface or intraslab, or the database is built in.
         """
+        self._check_editable(db_id)
         db = self.dbs[db_id]
         if regime is not None:
             if regime not in REGIMES:
@@ -622,6 +644,7 @@ class Registry:
         Args:
             db_id: The database.
         """
+        self._check_editable(db_id)
         self.dbs.pop(db_id)
         if self.root and (self.root / db_id).exists():
             shutil.rmtree(self.root / db_id)

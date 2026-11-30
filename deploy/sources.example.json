@@ -1,0 +1,15 @@
+[
+  {
+    "id": "nga-west2",
+    "name": "NGA-West2",
+    "regime": "crustal",
+    "flatfile": "/data/sources/NGA_West2_Flatfile_RotD50_d005_public_version.xlsx"
+  },
+  {
+    "id": "nga-sub",
+    "name": "NGA-Sub",
+    "regime": "interface",
+    "flatfile": "/data/sources/NGAsub_MegaFlatfile_RotD50_050_R211022_public.xlsx",
+    "regime_map": {}
+  }
+]

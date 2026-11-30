@@ -300,9 +300,14 @@ function showTotal() {
 }
 
 // ═══════════════════════════════════════════ TAB 2: databases
+// Built-in databases load in the background when the app starts: check again until they're ready.
+let databasePoll = null;
 async function refreshDatabases() {
   view.databases = await api("api/databases");
   renderDatabases();
+  const loading = view.databases.some((d) => d.status === "waiting" || d.status === "loading");
+  clearTimeout(databasePoll);
+  if (loading) databasePoll = setTimeout(() => refreshDatabases().catch(() => {}), 5000);
 }
 
 function regimeSelect(selected, label, onchange) {
@@ -320,12 +325,16 @@ function renderDatabases() {
     const included = inputs.scaling.dbInclude[db.id] ?? true;
     const tr = el("tr", { class: included ? "" : "off" });
     const byRegime = Object.entries(db.n_by_regime).map(([r, n]) => `${REGIME_LABEL[r]} ${n}`).join(" · ");
-    const notes = db.n_warnings ? el("span", { class: "status-no", title: db.warnings.join("\n"), text: `Warning: ${db.n_warnings}` }) : "";
+    const notes = [];
+    if (db.managed) notes.push(el("span", { class: "oc-badge", title: "Set up by the app's administrator; always available", text: "Built in" }), " ");
+    if (db.status === "waiting" || db.status === "loading") notes.push(el("span", { class: "oc-help", text: "Loading… the first start can take a few minutes." }));
+    if (db.status === "error") notes.push(el("span", { class: "status-no", title: db.message, text: "Error: couldn't load. Tell the tool's owner." }));
+    if (db.n_warnings) notes.push(el("span", { class: "status-no", title: db.warnings.join("\n"), text: `Warning: ${db.n_warnings}` }));
     tr.append(
       el("td", {}, el("input", { type: "checkbox", checked: included, "aria-label": `Include ${db.name}`,
         onchange: (e) => { inputs.scaling.dbInclude[db.id] = e.target.checked; tr.className = e.target.checked ? "" : "off"; saveInputs(); } })),
       el("td", { text: db.name }),
-      el("td", {}, regimeSelect(db.regime, `Default regime of ${db.name}`, async (e) => {
+      el("td", {}, db.managed ? el("span", { text: REGIME_LABEL[db.regime] }) : regimeSelect(db.regime, `Default regime of ${db.name}`, async (e) => {
         try {
           Object.assign(db, await api(`api/databases/${encodeURIComponent(db.id)}`, {
             method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ regime: e.target.value }),
@@ -338,7 +347,7 @@ function renderDatabases() {
       el("td", { class: "oc-num", text: String(db.n_with_time_series) }),
       el("td", { class: "oc-num", text: String(db.n_with_metadata) }),
       el("td", {}, notes),
-      el("td", {}, el("button", { type: "button", class: "icon-btn", text: "Delete", onclick: async () => {
+      el("td", {}, db.managed ? "" : el("button", { type: "button", class: "icon-btn", text: "Delete", onclick: async () => {
         if (!(await askConfirm(`Delete the database "${db.name}"? Its uploaded files are removed from the server.`, "Delete"))) return;
         try {
           await api(`api/databases/${encodeURIComponent(db.id)}`, { method: "DELETE" });
@@ -691,6 +700,7 @@ function renderAll() {
     view.config = await api("api/config");
     view.databases = await api("api/databases");
     renderAll();
+    refreshDatabases().catch(() => {});
   } catch (err) {
     notify(err.message);
   }

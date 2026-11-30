@@ -43,7 +43,7 @@ MIN_POINTS_TO_INTERPOLATE = 2
 # ── database building ──
 PARALLEL_MIN_RECORDS = 20  # below this, records are processed in one process
 PARALLEL_CHUNK_SIZE = 8
-CACHE_VERSION = 3  # bump when the cached database format changes
+CACHE_VERSION = 4  # bump when the cached database format changes
 TIME_SERIES_EXTENSIONS = (".at2", ".txt", ".acc", ".dat", ".asc")
 DEFAULT_RSN_REGEX = r"RSN\s*(\d+)"
 MAX_UNZIPPED_BYTES = 1_000_000_000  # 1 GB: largest uploaded .zip contents accepted

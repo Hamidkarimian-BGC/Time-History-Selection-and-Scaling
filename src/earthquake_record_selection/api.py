@@ -3,6 +3,8 @@
 import io
 import os
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from importlib.resources import files
 from pathlib import Path
 from typing import Literal
@@ -31,6 +33,7 @@ from earthquake_record_selection.selection import (
     select_and_scale,
     suite_statistics,
 )
+from earthquake_record_selection.sources import SourceLoader, read_sources
 from earthquake_record_selection.target import clean_target_rows, parse_pasted_text
 
 STATIC_DIR = str(files("earthquake_record_selection") / "static")
@@ -38,8 +41,33 @@ UNPROCESSABLE = 422
 NOT_FOUND = 404
 TOO_LARGE = 413
 
-app = FastAPI(title="Earthquake Record Selection and Scaling", version=__version__)
-registry = Registry(Path(os.environ.get("RECORD_DATA_DIR", "data")))
+DATA_DIR = Path(os.environ.get("RECORD_DATA_DIR", "data"))
+registry = Registry(DATA_DIR)
+loader = SourceLoader(registry, [])
+
+
+def _sources_file() -> Path | None:
+    """The built-in databases' sources file: $RECORD_SOURCES, else sources.json in the data folder."""
+    path = Path(os.environ.get("RECORD_SOURCES", DATA_DIR / "sources.json"))
+    return path if path.is_file() else None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Start loading the built-in databases in the background when the app starts."""
+    global loader  # noqa: PLW0603 - one loader per app process
+    path = _sources_file()
+    if path is not None:
+        try:
+            loader = SourceLoader(registry, read_sources(path))
+        except ValueError as exc:
+            logger.error("Built-in databases not loaded: {}", exc)
+        else:
+            loader.start()
+    yield
+
+
+app = FastAPI(title="Earthquake Record Selection and Scaling", version=__version__, lifespan=lifespan)
 
 
 def _bad_input(message: str) -> HTTPException:
@@ -70,12 +98,14 @@ def config() -> dict:
 # ─────────────────────────────────────────────────────────── databases
 @app.get("/api/databases")
 def list_databases() -> list[dict]:
-    """Every database the app holds.
+    """Every database the app holds, with built-in ones that are still loading listed first.
 
     Returns:
-        One summary per database.
+        One summary per database (``status`` is ``ready``, ``waiting``, ``loading`` or ``error``).
     """
-    return [db.summary() for db in registry.dbs.values()]
+    pending = loader.pending()
+    pending_ids = {p["id"] for p in pending}
+    return pending + [db.summary() for db in registry.dbs.values() if db.id not in pending_ids]
 
 
 def _read_zip(name: str, data: bytes, upload: Upload) -> None:
@@ -204,7 +234,10 @@ def update_database(db_id: str, body: DatabaseUpdate) -> dict:
         The updated summary.
     """
     _database_or_404(db_id)
-    return registry.update(db_id, body.name, body.regime).summary()
+    try:
+        return registry.update(db_id, body.name, body.regime).summary()
+    except ValueError as exc:
+        raise _bad_input(str(exc)) from exc
 
 
 @app.delete("/api/databases/{db_id}")
@@ -218,7 +251,10 @@ def delete_database(db_id: str) -> dict[str, str]:
         The deleted id.
     """
     _database_or_404(db_id)
-    registry.remove(db_id)
+    try:
+        registry.remove(db_id)
+    except ValueError as exc:
+        raise _bad_input(str(exc)) from exc
     return {"deleted": db_id}
 
 

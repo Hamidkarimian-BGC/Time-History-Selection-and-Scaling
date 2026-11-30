@@ -10,7 +10,9 @@ import csv
 import io
 import re
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import chain, islice
 from pathlib import Path
 
 import numpy as np
@@ -110,7 +112,30 @@ def regime_from_text(value: str) -> str | None:
     return None
 
 
-def read_rows(data: bytes | str, filename: str = "") -> list[list[str]]:
+def _cells(row: tuple) -> list[str]:
+    return ["" if v is None else str(v) for v in row]
+
+
+def _excel_rows(source: str | Path | io.BytesIO) -> Iterator[list[str]]:
+    """Rows of the first worksheet that has a recognisable header row, read lazily.
+
+    Workbooks are streamed (openpyxl read-only mode), so a 21 000-row flatfile is never held in memory.
+    """
+    workbook = openpyxl.load_workbook(source, read_only=True, data_only=True)
+    try:
+        for sheet in workbook.worksheets:
+            rows = sheet.iter_rows(values_only=True)
+            head = [_cells(r) for r in islice(rows, HEADER_SEARCH_ROWS)]
+            if _find_header(head)[0] is not None:
+                yield from head
+                for r in rows:
+                    yield _cells(r)
+                return
+    finally:
+        workbook.close()
+
+
+def read_rows(data: bytes | str, filename: str = "") -> Iterable[list[str]]:
     """Read a CSV file or an Excel workbook as rows of strings.
 
     For a workbook, the first sheet that contains a recognisable header row is used.
@@ -122,33 +147,27 @@ def read_rows(data: bytes | str, filename: str = "") -> list[list[str]]:
     Returns:
         The rows, every cell as a string (empty cells as "").
     """
-    is_excel = isinstance(data, bytes) and (filename.lower().endswith((".xlsx", ".xlsm")) or data[:2] == b"PK")
-    if is_excel:
-        workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        chosen: list[list[str]] = []
-        for sheet in workbook.worksheets:
-            rows = [["" if v is None else str(v) for v in r] for r in sheet.iter_rows(values_only=True)]
-            if _find_header(rows)[0] is not None:
-                chosen = rows
-                break
-            chosen = chosen or rows
-        workbook.close()
-        return chosen
+    if isinstance(data, bytes) and (filename.lower().endswith((".xlsx", ".xlsm")) or data[:2] == b"PK"):
+        return _excel_rows(io.BytesIO(data))
     text = data.decode(errors="replace") if isinstance(data, bytes) else data
-    return list(csv.reader(io.StringIO(text)))
+    return csv.reader(io.StringIO(text))
 
 
-def read_rows_path(path: str | Path) -> list[list[str]]:
-    """Read a CSV or Excel flatfile from disk as rows of strings.
+def read_rows_path(path: str | Path) -> Iterator[list[str]]:
+    """Read a CSV or Excel flatfile from disk as rows of strings, lazily.
 
     Args:
         path: The flatfile.
 
-    Returns:
+    Yields:
         The rows.
     """
     p = Path(path)
-    return read_rows(p.read_bytes(), p.name)
+    if p.suffix.lower() in {".xlsx", ".xlsm"}:
+        yield from _excel_rows(p)
+        return
+    with p.open(newline="", errors="replace") as f:
+        yield from csv.reader(f)
 
 
 def _map_columns(header: list[str]) -> dict[str, int]:
@@ -261,11 +280,11 @@ def _clean_code(raw: str) -> str:
     return raw[:-2] if raw.endswith(".0") else raw
 
 
-def parse_flatfile(rows: list[list[str]], regime_map: dict[str, str] | None = None) -> Flatfile:
+def parse_flatfile(rows: Iterable[list[str]], regime_map: dict[str, str] | None = None) -> Flatfile:
     """Parse flatfile rows into records.
 
     Args:
-        rows: The file as rows of strings (see ``read_rows``).
+        rows: The file as rows of strings (see ``read_rows``); read once, in order, so it can be a stream.
         regime_map: Raw tectonic-type value -> ``crustal``, ``interface`` or ``intraslab``, e.g.
             ``{"0": "interface", "1": "intraslab"}``. Text values such as "Interface" are recognised
             without a map.
@@ -277,12 +296,14 @@ def parse_flatfile(rows: list[list[str]], regime_map: dict[str, str] | None = No
     Raises:
         ValueError: If no header row with a record id or H1/H2 file-name columns is found.
     """
-    start, cols = _find_header(rows)
+    stream = iter(rows)
+    head = list(islice(stream, HEADER_SEARCH_ROWS))
+    start, cols = _find_header(head)
     if start is None or cols is None:
         raise ValueError(
             "No header row with a record id (RSN) or H1/H2 file-name columns was found in the metadata file."
         )
-    header = rows[start]
+    header = head[start]
     ff = Flatfile(mapping={f: str(header[j]).strip() for f, j in cols.items()})
     ff.periods, psa_cols, multiple = _psa_columns(header, set(cols.values()))
     if ff.periods.size:
@@ -295,7 +316,7 @@ def parse_flatfile(rows: list[list[str]], regime_map: dict[str, str] | None = No
     rmap = {str(k).strip(): v for k, v in (regime_map or {}).items()}
     counts: Counter = Counter()
 
-    for row in rows[start + 1 :]:
+    for row in chain(head[start + 1 :], stream):
         if not row or all(not str(x).strip() for x in row):
             break
         rec = {}

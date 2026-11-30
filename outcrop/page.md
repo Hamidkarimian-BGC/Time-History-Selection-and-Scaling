@@ -2,7 +2,7 @@
 
 Dynamic analyses of slopes, dams, foundations and structures need a suite of earthquake acceleration records whose spectra match a target spectrum over the periods that matter. Finding suitable records in large databases and scaling them by hand in spreadsheets is slow and hard to check.
 
-This tool searches ground-motion databases for records that meet your criteria, scales each one to your target spectrum, and ranks them by how well they fit. It works with NGA-West2 (crustal) and NGA-Sub (interface and intraslab) flatfiles and records, and with records you upload yourself.
+This tool searches ground-motion databases for records that meet your criteria, scales each one to your target spectrum, and ranks them by how well they fit. NGA-West2 (crustal) and NGA-Sub (interface and intraslab) are built in, using their RotD50 flatfiles, and you can add records you upload yourself.
 
 Each record's scale factor minimises the log misfit between its spectrum and the target over your period range. You can tick records in and out and see the suite mean and its ratio to the target update straight away.
 
@@ -19,7 +19,7 @@ Each record's scale factor minimises the log misfit between its spectrum and the
 3. Tick the selection criteria the records must meet (for example magnitude, rupture distance, Vs30 or significant duration) and enter their ranges.
 4. On **Linear scaling of H components**, set the period range, how many records you need for each regime, and the scale-factor limits.
 5. Choose the scaling mode: mean horizontal spectrum with H1 and H2 scaled together (3D), or a single component (2D). For 3D, choose the mean definition: geometric mean, RotD50 or RotD100.
-6. Tick the databases to search. To add one, choose a flatfile and/or record files, check the recognised columns and map any tectonic-type codes, then press **Upload and process**.
+6. Tick the databases to search. NGA-West2 and NGA-Sub are built in. To add your own, choose a flatfile and/or record files, check the recognised columns and map any tectonic-type codes, then press **Upload and process**.
 7. Press **Run selection and scaling**. Review the screening counts, the chart and the table, and tick records in or out.
 8. Use **Export table (CSV)** to keep the selection and scale factors, and **Copy RSN list** to download any records you still need from PEER.
 
@@ -43,7 +43,7 @@ Each record's scale factor minimises the log misfit between its spectrum and the
 - The target value in each criterion is for reference only; records are filtered by the minimum and maximum, and ranked by spectral misfit.
 - Records known only from a flatfile have the flatfile's RotD50 spectrum. Select them with the RotD50 mean definition, then download their time series; the geometric mean, RotD100 and the 2D mode need the records themselves.
 - Records are excluded when the longest period of interest is beyond their usable period (1 / lowest usable frequency, when the flatfile gives it).
-- The NGA-Sub column names and tectonic-type codes have not yet been checked against the released files. Read the recognised columns when you add a flatfile, and map each code using the database's documentation.
+- The built-in databases come from their flatfiles, so their records have RotD50 spectra only until you download the time series. Choose RotD50 as the mean definition to search them.
 - Record files whose header names no units are read as g, and a warning is shown.
 - Databases you upload are stored on the app's server and can be seen by everyone who uses the tool. Don't upload client-confidential records.
 

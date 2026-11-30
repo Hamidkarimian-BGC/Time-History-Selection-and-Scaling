@@ -33,6 +33,8 @@ With Docker: `docker build -t earthquake-record-selection .` then
 | `src/earthquake_record_selection/selection.py` | Screening, scale factors, ranking, suite mean and ratio to target |
 | `src/earthquake_record_selection/target.py` | Reading a pasted or typed target spectrum |
 | `src/earthquake_record_selection/importer.py` | The `earthquake-record-import` command for whole databases |
+| `src/earthquake_record_selection/sources.py` | Built-in databases listed in a sources file, loaded in the background |
+| `deploy/sources.example.json` | Example sources file for NGA-West2 and NGA-Sub |
 | `src/earthquake_record_selection/constants.py` | Every constant and limit, with units and sources |
 | `src/earthquake_record_selection/api.py` | The web routes. They validate input and call the package. |
 | `src/earthquake_record_selection/static/` | The page. JavaScript collects input, calls the API and shows the result. It never calculates. |
@@ -58,6 +60,28 @@ log residual left after scaling.
 usable period (1 / lowest usable frequency) at least Tmax, unscaled criteria (Mw, Rrup, Vs30, durations),
 scale-factor limits, scaled criteria (PGA, PGV and CAV × SF; Arias intensity × SF²). Then at most *n* records per
 earthquake.
+
+## Built-in databases (set up once by IT)
+
+NGA-West2 and NGA-Sub are meant to be always available, so users don't upload anything. The databases
+need a PEER login to download and must not be redistributed, so they are never put in this repository.
+
+1. Copy the flatfiles into the app's storage (the `/data` volume), e.g. `/data/sources/`:
+   - `NGA_West2_Flatfile_RotD50_d005_public_version.xlsx` (RotD50, 5 % damping)
+   - `NGAsub_MegaFlatfile_RotD50_050_R211022_public.xlsx`
+2. Copy `deploy/sources.example.json` to `/data/sources.json` and check the paths. (Or point
+   `RECORD_SOURCES` at another file.)
+3. Fill in the NGA-Sub `regime_map` with the meaning of its tectonic-type codes, e.g.
+   `{"0": "interface", "1": "intraslab"}`. Check the codes first: run
+   `earthquake-record-import --name NGA-Sub --regime interface --flatfile <file> --inspect` and the NGA-Sub
+   documentation. **Without a map, every NGA-Sub record without a recognisable text value is treated as
+   interface.**
+4. Restart the app. It loads the databases in the background (a few minutes the first time; the page shows
+   "Loading…") and caches them in `/data`, so later restarts are quick. Changing a file path or the
+   `regime_map` re-imports that database.
+
+Built-in databases are marked "Built in" in the page and can't be changed or deleted there. Each entry can also
+have `records_dir` (a folder of downloaded .AT2 files) and `rsn_regex`.
 
 ## Loading NGA-West2 and NGA-Sub
 

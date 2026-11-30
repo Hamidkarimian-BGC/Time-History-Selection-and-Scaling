@@ -42,8 +42,10 @@ docker run -p 8000:8000 -v earthquake-records:/data earthquake-record-selection
 | `RECORD_DATA_DIR` | Folder for databases and their processed-spectra cache. `/data` in the container (a volume); `./data` locally. Mount persistent storage here. |
 | Health check | `GET /api/health` |
 
-Large databases (all of NGA-West2 or NGA-Sub) are loaded on the server with the `earthquake-record-import`
-command; see the README.
+**Built-in databases:** NGA-West2 and NGA-Sub are listed in `/data/sources.json` (example in
+`deploy/sources.example.json`) with their flatfiles copied to `/data/sources/`. The app loads them in the
+background at start and caches them; see "Built-in databases" in the README. `RECORD_SOURCES` can point to the
+sources file elsewhere.
 
 ## Compromises and notes for IT
 
